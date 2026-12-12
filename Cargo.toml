@@ -184,7 +184,7 @@ parking_lot = "0.12.5" # sync, diagnostic; 0.13 requires rustc 1.95, above the 1
 rustc-hash = "2.1.3" # intern, sync, cache
 smallvec = { version = "1.15.1", features = ["const_generics", "union"] } # collect
 thread_local = "1.1.10" # arena
-tikv-jemallocator = "0.7.0" # allocator
+tikv-jemallocator = "0.8.0" # allocator
 
 # Benches. CodSpeed's drop-in replacement for `criterion`: it counts instructions in CI and runs
 # plain criterion locally.
