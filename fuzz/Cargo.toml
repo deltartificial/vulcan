@@ -155,6 +155,9 @@ blanket_clippy_restriction_lints = "allow"
 implicit_return = "allow"
 # Contradicts `unseparated_literal_suffix`, which is kept: `1_u32`.
 separated_literal_suffix = "allow"
+# Contradicts `big_endian_bytes` and `host_endian_bytes`, which are kept: bytes become integers in
+# little-endian order, so a hash or a bitmap is the same on every machine.
+little_endian_bytes = "allow"
 # Contradicts `pub_without_shorthand`, which is kept: `pub(crate)`, as rustfmt writes it.
 pub_with_shorthand = "allow"
 # Contradicts `semicolon_inside_block`, which is kept.

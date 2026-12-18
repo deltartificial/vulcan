@@ -114,10 +114,13 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
     #[track_caller]
     pub fn insert(&mut self, index: Index) -> bool {
         let (word_index, mask) = self.locate(index);
-        let before = self.words[word_index];
-        self.words[word_index] = before | mask;
-        assert!(self.words[word_index] & mask == mask, "the bit is set after an insert");
-        assert_eq!(self.words[word_index] & !mask, before & !mask, "other bits are untouched");
+        // One borrow of the word: each access through the set would test again whether the
+        // words are inline, and whether the index lies within them.
+        let word = &mut self.words[word_index];
+        let before = *word;
+        *word = before | mask;
+        assert!(*word & mask == mask, "the bit is set after an insert");
+        assert!(*word & !mask == before & !mask, "other bits are untouched");
         before & mask == 0
     }
 
@@ -130,10 +133,12 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
     #[track_caller]
     pub fn remove(&mut self, index: Index) -> bool {
         let (word_index, mask) = self.locate(index);
-        let before = self.words[word_index];
-        self.words[word_index] = before & !mask;
-        assert!(self.words[word_index] & mask == 0, "the bit is clear after a remove");
-        assert_eq!(self.words[word_index] & !mask, before & !mask, "other bits are untouched");
+        // One borrow of the word, as in `insert`.
+        let word = &mut self.words[word_index];
+        let before = *word;
+        *word = before & !mask;
+        assert!(*word & mask == 0, "the bit is clear after a remove");
+        assert!(*word & !mask == before & !mask, "other bits are untouched");
         before & mask != 0
     }
 
@@ -147,8 +152,9 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
     #[track_caller]
     pub fn contains(&self, index: Index) -> bool {
         let (word_index, mask) = self.locate(index);
-        assert!(word_index < self.words.len(), "an index of the domain has its word");
-        self.words[word_index] & mask != 0
+        let words = self.words.as_slice();
+        assert!(word_index < words.len(), "an index of the domain has its word");
+        words[word_index] & mask != 0
     }
 
     /// Returns the number of indices in the set.
@@ -254,9 +260,11 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
         self.assert_invariants();
         let domain_count = self.domain_count;
         (0_u32..).zip(self.words.iter()).flat_map(move |(word_index, &word)| {
-            let base = word_index * WORD_BITS;
+            // Wrapping, so that no check sits between the bits of a word. Neither wraps: the
+            // assertion below bounds the result by the domain.
+            let base = word_index.wrapping_mul(WORD_BITS);
             BitIndices(word).map(move |bit| {
-                let value = base + bit;
+                let value = base.wrapping_add(bit);
                 assert!(value < domain_count, "a present index lies in the domain");
                 Index::from_usize(usize_from_u32(value))
             })
@@ -275,8 +283,9 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
         );
         let word_index = usize_from_u32(bit_index.divide_floor(WORD_BITS));
         let mask: Word = 1 << bit_index.remainder(WORD_BITS);
-        assert!(word_index < self.words.len(), "an index in the domain has a word");
-        assert_eq!(mask.count_ones(), 1, "a mask selects one bit");
+        // Not a count of its bits, which the compiler would compute on every call: one shifted
+        // by less than the width of a word is one bit, and it folds this check away.
+        assert!(mask != 0, "a mask selects one bit");
         (word_index, mask)
     }
 
@@ -350,7 +359,9 @@ fn subtract_words(target: &mut [Word], source: &[Word]) -> bool {
 
 /// Counts the set bits of `words`.
 fn count_ones(words: &[Word]) -> u32 {
-    let count: u32 = words.iter().map(|word| word.count_ones()).sum();
+    // A wrapping sum, which the compiler computes several words at a time where a checked one
+    // tests every addition. It cannot wrap: a set holds at most `u32::MAX` indices.
+    let count = words.iter().fold(0_u32, |count, word| count.wrapping_add(word.count_ones()));
     assert!(usize_from_u32(count) <= words.len() * WORD_BITS_USIZE, "at most every bit is set");
     count
 }

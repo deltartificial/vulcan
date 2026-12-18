@@ -215,9 +215,10 @@ impl<Index: TypedIndex, Value> IndexVec<Index, Value> {
         assert!(count < self.capacity, "the index vector is full");
         let index = Index::from_usize(usize_from_u32(count));
         assert!(index.index() < usize_from_u32(self.capacity), "a new index lies in the capacity");
-        let allocation_before = self.raw.capacity();
+        // Checked before the push, not after: the compiler then knows that the push cannot
+        // grow the buffer, and drops the call that would.
+        assert!(self.raw.len() < self.raw.capacity(), "a push never reallocates");
         self.raw.push(value);
-        assert_eq!(self.raw.capacity(), allocation_before, "a push never reallocates");
         // An index is 0-based and a count 1-based: the new element's index plus one is the length.
         assert_eq!(index.index() + 1, self.raw.len(), "the pushed index is the last one");
         index
@@ -285,11 +286,15 @@ impl<Index: TypedIndex, Value> IndexVec<Index, Value> {
     #[must_use = "the element is the only result"]
     #[track_caller]
     pub fn get(&self, index: Index) -> Option<&Value> {
-        assert!(
-            index.index() < usize_from_u32(self.capacity),
-            "index beyond the capacity of the vector"
-        );
-        self.raw.get(index.index())
+        let element = self.raw.get(index.index());
+        // Checked on a miss only: an element that exists lies within the capacity.
+        if element.is_none() {
+            assert!(
+                index.index() < usize_from_u32(self.capacity),
+                "index beyond the capacity of the vector"
+            );
+        }
+        element
     }
 
     /// Returns the element at `index` mutably, or `None` if the vector does not reach it yet.
@@ -301,10 +306,13 @@ impl<Index: TypedIndex, Value> IndexVec<Index, Value> {
     #[must_use = "the element is the only result"]
     #[track_caller]
     pub fn get_mut(&mut self, index: Index) -> Option<&mut Value> {
-        assert!(
-            index.index() < usize_from_u32(self.capacity),
-            "index beyond the capacity of the vector"
-        );
+        // Checked on a miss only: an element that exists lies within the capacity.
+        if index.index() >= self.raw.len() {
+            assert!(
+                index.index() < usize_from_u32(self.capacity),
+                "index beyond the capacity of the vector"
+            );
+        }
         self.raw.get_mut(index.index())
     }
 
@@ -384,12 +392,14 @@ impl<Index: TypedIndex, Value> ops::Index<Index> for IndexVec<Index, Value> {
     #[track_caller]
     fn index(&self, index: Index) -> &Value {
         let position = index.index();
-        // Checked apart from the length, so an index from a larger vector is told from one that
-        // this vector has not reached yet.
-        assert!(
-            position < usize_from_u32(self.capacity),
-            "index beyond the capacity of the vector"
-        );
+        // The capacity is checked on a miss only, and apart from the length, so an index from a
+        // larger vector is told from one that this vector has not reached yet.
+        if position >= self.raw.len() {
+            assert!(
+                position < usize_from_u32(self.capacity),
+                "index beyond the capacity of the vector"
+            );
+        }
         assert!(position < self.raw.len(), "index past the end of the vector");
         &self.raw[position]
     }
@@ -400,10 +410,13 @@ impl<Index: TypedIndex, Value> ops::IndexMut<Index> for IndexVec<Index, Value> {
     #[track_caller]
     fn index_mut(&mut self, index: Index) -> &mut Value {
         let position = index.index();
-        assert!(
-            position < usize_from_u32(self.capacity),
-            "index beyond the capacity of the vector"
-        );
+        // As in `index`: the capacity is checked on a miss only.
+        if position >= self.raw.len() {
+            assert!(
+                position < usize_from_u32(self.capacity),
+                "index beyond the capacity of the vector"
+            );
+        }
         assert!(position < self.raw.len(), "index past the end of the vector");
         &mut self.raw[position]
     }

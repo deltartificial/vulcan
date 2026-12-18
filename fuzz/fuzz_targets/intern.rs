@@ -5,6 +5,7 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use core::iter;
 use libfuzzer_sys::fuzz_target;
 use vulcan::{
     arena::{Bump, BumpExtension as _},
@@ -13,12 +14,13 @@ use vulcan::{
     intern::{Interner, Symbol},
 };
 
-/// The longest word an operation interns, in bytes.
-const WORD_SIZE_BYTES_MAX: u32 = 4;
+/// The longest word an operation interns, in bytes: 20 bytes of padding and four letters.
+const WORD_SIZE_BYTES_MAX: u32 = 24;
 
 // Drives the interner and a model (a `Vec<String>` of the strings in insertion order, and a map
 // from string to position) with the same operations. The first byte picks the capacity; each
-// following pair of bytes is an operation and its argument. Interning the same string twice
+// following pair of bytes is an operation, whose high bits pick the length of the padding of the
+// word, and its argument. Interning the same string twice
 // gives the same symbol, resolving a symbol gives its string back, and a new string is interned
 // only while the model holds fewer strings than the capacity.
 fuzz_target!(|data: &[u8]| {
@@ -30,11 +32,16 @@ fuzz_target!(|data: &[u8]| {
     let mut positions: BTreeMap<String, u32> = BTreeMap::new();
 
     for &[operation, argument] in operations.as_chunks::<2>().0 {
-        // Words from a three-letter alphabet, up to four letters long, so they repeat often.
-        let word_size_bytes = u32::from(argument.remainder(5));
-        let word: String = (0..word_size_bytes)
-            .map(|shift| char::from(b'a' + (argument >> shift).remainder(3)))
-            .collect();
+        // Words from a three-letter alphabet, up to four letters long, so they repeat often,
+        // after 0 to 20 bytes of padding, so they cover every way the interner keys a string:
+        // up to 3 bytes, up to 7, up to 16, and longer.
+        let padding_size_bytes = u32::from((operation >> 2_u8).remainder(6)) * 4;
+        let letter_count = u32::from(argument.remainder(5));
+        let letters =
+            (0..letter_count).map(|shift| char::from(b'a' + (argument >> shift).remainder(3)));
+        let word: String =
+            iter::repeat_n('_', usize_from_u32(padding_size_bytes)).chain(letters).collect();
+        assert!(word.len() <= usize_from_u32(WORD_SIZE_BYTES_MAX), "a word fits in its budget");
         match operation.remainder(3) {
             0 => {
                 let known = positions.get(&word).copied();

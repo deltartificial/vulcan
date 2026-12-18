@@ -132,6 +132,18 @@ fn bench_alloc(criterion: &mut Criterion) {
             },
         );
         group.bench_with_input(
+            BenchmarkId::new("pool", node_count),
+            &node_count,
+            |bencher, &count| {
+                bencher.iter(|| {
+                    let arena = Bump::with_fixed_capacity(count * 16);
+                    let mut pool = arena.allocate_pool(count);
+                    let total: usize = (0..count).map(|i| pool.allocate([i; 4]).len()).sum();
+                    total
+                });
+            },
+        );
+        group.bench_with_input(
             BenchmarkId::new("box", node_count),
             &node_count,
             |bencher, &count| {

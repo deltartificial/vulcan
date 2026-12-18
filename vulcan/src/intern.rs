@@ -45,12 +45,11 @@ use core::{
     borrow::Borrow,
     cmp::Ordering,
     fmt,
-    hash::{BuildHasher as _, Hash, Hasher},
+    hash::{Hash, Hasher},
     mem,
     ops::Deref,
     ptr,
 };
-use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
 crate::newtype_index! {
@@ -71,29 +70,71 @@ const _: () =
 
 /// A string interner that maps each distinct string to a [`Symbol`].
 ///
-/// The strings live in a borrowed arena. A hash table with the `FxHash` hasher (fast on short keys
-/// like identifiers) maps each string to its symbol, and stores both in the same slot, so a hit
-/// reads the slot and the string and nothing in between. A list in insertion order maps a symbol
-/// back to its string, so resolving it is an index.
+/// The strings live in a borrowed arena. An open-addressing table, allocated once with at least
+/// twice as many slots as the capacity, maps each string to its symbol. A slot holds the key of
+/// its string next to the symbol, and the key of a string of at most 16 bytes is the string
+/// itself: a hit on an identifier compares three integers and follows no pointer. A list in
+/// insertion order maps a symbol back to its string, so resolving it is an index.
 #[derive(Debug, Clone)]
 pub struct Interner<'arena> {
     /// The arena that holds the bytes of every string.
     arena: &'arena Bump,
-    /// Each interned string with its symbol, for lookups.
-    table: HashTable<InternerEntry<'arena>>,
+    /// The table: a power-of-two number of slots, of which at most half are taken, so every
+    /// probe ends on an empty slot.
+    slots: Vec<InternerSlot>,
     /// The interned strings, in insertion order: the string of a symbol is at its index.
     strings: Vec<&'arena str>,
     /// The number of distinct strings the interner may hold.
     capacity: u32,
 }
 
-/// A slot of the table of an [`Interner`]: a string and the symbol it was given.
+/// The longest string whose key holds every one of its bytes.
+const INTERNER_KEY_INLINE_SIZE_BYTES_MAX: usize = 16;
+
+/// Odd constants that the hash of a key mixes in: the digits of pi, as in `wyhash`.
+const INTERNER_SEED_HEAD: u64 = 0x243f_6a88_85a3_08d3;
+/// The second constant, see [`INTERNER_SEED_HEAD`].
+const INTERNER_SEED_TAIL: u64 = 0x1319_8a2e_0370_7344;
+
+/// What the table hashes and compares in place of a string.
+///
+/// For a string of at most 16 bytes the key holds every byte, so two equal keys are two equal
+/// strings. For a longer string the tail is a digest of all its bytes, and equal keys are then
+/// confirmed by comparing the strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InternerKey {
+    /// The first bytes of the string: 8 of them, or 4, or all of a string of at most 3 bytes.
+    head: u64,
+    /// The last bytes of a string of at most 16 bytes, or a digest of a longer string.
+    tail: u64,
+    /// The length of the string, in bytes.
+    length: u32,
+}
+
+/// A slot of the table of an [`Interner`]: the key of a string and the symbol it was given.
 #[derive(Debug, Clone, Copy)]
-struct InternerEntry<'arena> {
-    /// The interned string, in the arena.
-    string: &'arena str,
-    /// The symbol of `string`, its index in the list of strings.
-    symbol: Symbol,
+struct InternerSlot {
+    /// The head of the key of the string, zero in an empty slot.
+    head: u64,
+    /// The tail of the key of the string, zero in an empty slot.
+    tail: u64,
+    /// The length of the string, in bytes, zero in an empty slot.
+    length: u32,
+    /// The count of symbols up to and including this one, its index plus one. Zero marks an
+    /// empty slot, so a new table is zeroed memory.
+    symbol_count: u32,
+}
+
+// A slot is three words, so a table of 1 024 slots fits in the first-level cache.
+crate::static_assert_size!(InternerSlot, 24);
+
+/// The result of probing the table for a key.
+#[derive(Debug, Clone, Copy)]
+enum InternerProbe {
+    /// The string is interned, with this symbol.
+    Found(Symbol),
+    /// The string is not interned: the probe ended on this empty slot.
+    Vacant(u32),
 }
 
 impl<'arena> Interner<'arena> {
@@ -103,14 +144,18 @@ impl<'arena> Interner<'arena> {
     /// # Panics
     ///
     /// Panics if `capacity` is zero: an interner that can hold nothing is a configuration error.
+    /// Panics if `capacity` is above `2^30`, since the table has twice as many slots.
     #[must_use = "an interner that is never used wastes its allocation"]
     pub fn with_capacity(arena: &'arena Bump, capacity: u32) -> Self {
         assert!(capacity > 0, "an interner needs a capacity of at least one string");
-        let table = HashTable::with_capacity(usize_from_u32(capacity));
+        assert!(capacity <= 1 << 30_u32, "the slots of the table are counted in `u32`");
+        let slot_count = (capacity * 2).next_power_of_two();
+        let empty = InternerSlot { head: 0, tail: 0, length: 0, symbol_count: 0 };
+        let slots = vec![empty; usize_from_u32(slot_count)];
         let strings = Vec::with_capacity(usize_from_u32(capacity));
-        assert!(table.capacity() >= usize_from_u32(capacity), "the table covers the capacity");
+        assert!(slots.len() >= usize_from_u32(capacity) * 2, "at most half of the slots are taken");
         assert!(strings.capacity() >= usize_from_u32(capacity), "the list covers the capacity");
-        Self { arena, table, strings, capacity }
+        Self { arena, slots, strings, capacity }
     }
 
     /// Creates an interner for `capacity` strings, pre-filled with `strings`, so that well-known
@@ -150,23 +195,48 @@ impl<'arena> Interner<'arena> {
     #[inline]
     #[track_caller]
     pub fn intern(&mut self, string: &str) -> Symbol {
-        let hash = FxBuildHasher.hash_one(string);
-        let Some(entry) = self.table.find(hash, |entry| entry.string == string) else {
-            return self.intern_missing(string, hash);
+        // The common case, a known string of at most 16 bytes, is a leaf: it calls nothing and
+        // keeps its key in registers, so it is inlined into the caller's loop. Handing the key or
+        // the empty slot to the rare path, to save it a second probe, made a hit a third slower.
+        let found = if string.len() <= INTERNER_KEY_INLINE_SIZE_BYTES_MAX {
+            interner_probe_inline(&self.slots, &interner_key(string.as_bytes()))
+        } else {
+            None
         };
-        // The lookup has already compared the strings: comparing them again would double the cost
-        // of a hit, the common case, and check nothing new.
-        assert!(entry.symbol.as_u32() < self.capacity, "a found symbol lies within the capacity");
-        entry.symbol
+        match found {
+            Some(symbol) => {
+                // The probe has compared the keys, which hold every byte of the string: comparing
+                // the strings again would double the cost of a hit and check nothing new.
+                assert!(symbol.as_u32() < self.capacity, "a found symbol lies within the capacity");
+                symbol
+            }
+            None => self.intern_rare(string),
+        }
+    }
+
+    /// Interns a string that is new or longer than 16 bytes.
+    ///
+    /// Out of line: comparing long strings and inserting call other functions, which would make
+    /// every caller of [`intern`](Self::intern) save registers on the common path too.
+    #[inline(never)]
+    #[track_caller]
+    fn intern_rare(&mut self, string: &str) -> Symbol {
+        let key = interner_key(string.as_bytes());
+        match interner_probe(&self.slots, &self.strings, &key, string) {
+            InternerProbe::Found(symbol) => {
+                assert!(symbol.as_u32() < self.capacity, "a found symbol lies within the capacity");
+                symbol
+            }
+            InternerProbe::Vacant(slot_index) => self.intern_rare_missing(string, &key, slot_index),
+        }
     }
 
     /// Copies a string seen for the first time into the arena and gives it the next symbol.
     ///
-    /// Kept out of line and cold: a hit is the common case, and inlining this body with its checks
-    /// into every caller of [`intern`](Self::intern) made the hit path a quarter slower.
+    /// Cold: a hit is the common case.
     #[cold]
     #[track_caller]
-    fn intern_missing(&mut self, string: &str, hash: u64) -> Symbol {
+    fn intern_rare_missing(&mut self, string: &str, key: &InternerKey, slot_index: u32) -> Symbol {
         assert!(self.len() < self.capacity, "the interner is full");
         let allocated_bytes_before = self.arena.allocated_bytes();
         let fixed = self.arena.allocation_limit().is_some();
@@ -183,16 +253,18 @@ impl<'arena> Interner<'arena> {
             );
         }
         let symbol = Symbol::from_u32(u32_from_usize(self.strings.len()));
-        let table_capacity_before = self.table.capacity();
         let strings_capacity_before = self.strings.capacity();
         self.strings.push(stored);
-        let _slot =
-            self.table.insert_unique(hash, InternerEntry { string: stored, symbol }, |entry| {
-                FxBuildHasher.hash_one(entry.string)
-            });
-        assert_eq!(self.table.len(), self.strings.len(), "one slot per string");
-        assert_eq!(self.table.capacity(), table_capacity_before, "the table never reallocates");
+        let slot = &mut self.slots[usize_from_u32(slot_index)];
+        assert_eq!(slot.symbol_count, 0, "a new string takes an empty slot");
+        *slot = InternerSlot {
+            head: key.head,
+            tail: key.tail,
+            length: key.length,
+            symbol_count: symbol.as_u32() + 1,
+        };
         assert_eq!(self.strings.capacity(), strings_capacity_before, "the list never reallocates");
+        assert!(self.strings.len() * 2 <= self.slots.len(), "at most half of the slots are taken");
         symbol
     }
 
@@ -204,12 +276,20 @@ impl<'arena> Interner<'arena> {
     #[inline]
     #[must_use = "a lookup has no side effect"]
     pub fn get(&self, string: &str) -> Option<Symbol> {
-        let hash = FxBuildHasher.hash_one(string);
-        let entry = self.table.find(hash, |entry| entry.string == string)?;
-        let index = usize_from_u32(entry.symbol.as_u32());
+        let key = interner_key(string.as_bytes());
+        let found = if string.len() <= INTERNER_KEY_INLINE_SIZE_BYTES_MAX {
+            interner_probe_inline(&self.slots, &key)
+        } else {
+            match interner_probe(&self.slots, &self.strings, &key, string) {
+                InternerProbe::Found(symbol) => Some(symbol),
+                InternerProbe::Vacant(_) => None,
+            }
+        };
+        let symbol = found?;
+        let index = usize_from_u32(symbol.as_u32());
         assert!(index < self.strings.len(), "a found symbol has a string");
-        assert!(ptr::eq(self.strings[index], entry.string), "the symbol indexes its own string");
-        Some(entry.symbol)
+        assert_eq!(self.strings[index].len(), string.len(), "the symbol indexes its own string");
+        Some(symbol)
     }
 
     /// Returns the string behind `symbol`.
@@ -252,7 +332,7 @@ impl<'arena> Interner<'arena> {
     pub fn capacity(&self) -> u32 {
         assert!(self.capacity > 0, "the capacity was checked at construction");
         assert!(
-            self.table.capacity() >= usize_from_u32(self.capacity),
+            self.slots.len() >= usize_from_u32(self.capacity) * 2,
             "the table keeps its allocation"
         );
         assert!(
@@ -278,6 +358,186 @@ impl<'arena> Interner<'arena> {
         }
         empty
     }
+}
+
+/// Returns the key of the string made of `bytes`.
+///
+/// The branches read fixed-size chunks at both ends of the string, which overlap in the middle: a
+/// string of 8 to 16 bytes is two loads of 8 bytes, whatever its length.
+///
+/// # Panics
+///
+/// Panics if the string is longer than `u32::MAX` bytes, which no arena of this crate holds.
+#[inline]
+fn interner_key(bytes: &[u8]) -> InternerKey {
+    let length = u32_from_usize(bytes.len());
+    if let Some(&first) = bytes.first_chunk::<8>() {
+        let Some(&last) = bytes.last_chunk::<8>() else {
+            unreachable!("a string with eight first bytes has eight last bytes")
+        };
+        let head = u64::from_le_bytes(first);
+        if bytes.len() <= INTERNER_KEY_INLINE_SIZE_BYTES_MAX {
+            InternerKey { head, tail: u64::from_le_bytes(last), length }
+        } else {
+            InternerKey { head, tail: interner_key_digest(bytes), length }
+        }
+    } else {
+        let (head, tail) = interner_key_short(bytes);
+        InternerKey { head, tail, length }
+    }
+}
+
+/// Returns the head and the tail of the key of a string of at most 7 bytes.
+///
+/// A string of 4 to 7 bytes is its first 4 bytes and its last 4, which overlap; a shorter one
+/// fits in the head.
+#[inline]
+fn interner_key_short(bytes: &[u8]) -> (u64, u64) {
+    assert!(bytes.len() < 8, "a longer string is read 8 bytes at a time");
+    if let Some(&first) = bytes.first_chunk::<4>() {
+        let Some(&last) = bytes.last_chunk::<4>() else {
+            unreachable!("a string with four first bytes has four last bytes")
+        };
+        (u64::from(u32::from_le_bytes(first)), u64::from(u32::from_le_bytes(last)))
+    } else {
+        let head = match *bytes {
+            [] => 0,
+            [first] => u32::from(first),
+            [first, second] => u32::from_le_bytes([first, second, 0, 0]),
+            [first, second, third] => u32::from_le_bytes([first, second, third, 0]),
+            _ => unreachable!("a string without four first bytes has at most three"),
+        };
+        (u64::from(head), 0)
+    }
+}
+
+/// Returns a digest of every byte of a string too long for its key to hold: the tail of the key.
+///
+/// Sixteen bytes per multiplication, one half in each factor, so a string of 33 bytes costs
+/// three multiplications in a row and not five. Inlined into the one function that calls it,
+/// which is itself out of line: identifiers are short.
+#[inline]
+fn interner_key_digest(bytes: &[u8]) -> u64 {
+    assert!(bytes.len() > INTERNER_KEY_INLINE_SIZE_BYTES_MAX, "a short string is its own key");
+    let (chunks, _rest) = bytes.as_chunks::<16>();
+    let mut digest = INTERNER_SEED_TAIL;
+    for &chunk in chunks {
+        digest = interner_key_digest_fold(digest, chunk);
+    }
+    // The last 16 bytes cover the rest, which is shorter than a chunk, and overlap the last
+    // chunk.
+    let Some(&last) = bytes.last_chunk::<16>() else {
+        unreachable!("a string of more than 16 bytes has sixteen last bytes")
+    };
+    interner_key_digest_fold(digest, last)
+}
+
+/// Folds 16 bytes into a digest: the first 8 with the digest in one factor, the last 8 in the
+/// other.
+#[inline]
+fn interner_key_digest_fold(digest: u64, chunk: [u8; 16]) -> u64 {
+    let (halves, _rest) = chunk.as_chunks::<8>();
+    let &[low, high] = halves else { unreachable!("sixteen bytes are two halves of eight") };
+    interner_fold(Factors {
+        left: digest ^ u64::from_le_bytes(low),
+        right: INTERNER_SEED_HEAD ^ u64::from_le_bytes(high),
+    })
+}
+
+/// The two factors of a folded multiplication.
+#[derive(Debug, Clone, Copy)]
+struct Factors {
+    /// The first factor.
+    left: u64,
+    /// The second factor.
+    right: u64,
+}
+
+/// Multiplies two 64-bit factors into 128 bits and folds the two halves together, so that every
+/// bit of both factors reaches every bit of the result.
+#[inline]
+fn interner_fold(factors: Factors) -> u64 {
+    interner_fold_halves(factors.left.carrying_mul(factors.right, 0))
+}
+
+/// Returns the low and the high half of a 128-bit product, combined into 64 bits.
+#[inline]
+const fn interner_fold_halves((low, high): (u64, u64)) -> u64 {
+    low ^ high
+}
+
+/// Looks the key of a string of at most 16 bytes up in `slots`, and returns its symbol if the
+/// string is interned.
+///
+/// The hot loop of [`Interner::intern`], over a plain slice. Linear probing: the slots after the
+/// one the hash picks are read in order, and they share its cache line or the next. Equal keys
+/// are equal strings here, so the loop reads nothing but the table.
+#[inline]
+fn interner_probe_inline(slots: &[InternerSlot], key: &InternerKey) -> Option<Symbol> {
+    assert!(slots.len().is_power_of_two(), "the slot count is a power of two");
+    let slot_mask = slots.len() - 1;
+    let start = interner_slot_start(key);
+    for probe in 0..slots.len() {
+        let slot = &slots[start.wrapping_add(probe) & slot_mask];
+        if slot.symbol_count == 0 {
+            return None;
+        }
+        if interner_slot_matches(slot, key) {
+            return Some(Symbol::from_u32(slot.symbol_count - 1));
+        }
+    }
+    unreachable!("at most half of the slots are taken, so a probe ends on an empty slot")
+}
+
+/// Looks `key` up in `slots`: returns its symbol, or the empty slot where the probe ended.
+///
+/// The general probe, for a string of any length: a long string whose key matches a slot is
+/// compared with the string of that slot.
+fn interner_probe(
+    slots: &[InternerSlot],
+    strings: &[&str],
+    key: &InternerKey,
+    string: &str,
+) -> InternerProbe {
+    assert!(slots.len().is_power_of_two(), "the slot count is a power of two");
+    let slot_mask = slots.len() - 1;
+    let start = interner_slot_start(key);
+    for probe in 0..slots.len() {
+        let slot_index = start.wrapping_add(probe) & slot_mask;
+        let slot = &slots[slot_index];
+        if slot.symbol_count == 0 {
+            return InternerProbe::Vacant(u32_from_usize(slot_index));
+        }
+        if interner_slot_matches(slot, key) {
+            let symbol = Symbol::from_u32(slot.symbol_count - 1);
+            // Two long strings with one key differ only if their digests collide: compare them.
+            if strings[usize_from_u32(symbol.as_u32())] == string {
+                return InternerProbe::Found(symbol);
+            }
+        }
+    }
+    unreachable!("at most half of the slots are taken, so a probe ends on an empty slot")
+}
+
+/// Returns where the probe for `key` starts, before it is reduced to the slot count: the high
+/// half of the hash of the key.
+#[inline]
+fn interner_slot_start(key: &InternerKey) -> usize {
+    let hash = interner_fold(Factors {
+        left: key.head ^ INTERNER_SEED_HEAD,
+        right: key.tail ^ INTERNER_SEED_TAIL ^ u64::from(key.length),
+    });
+    let Ok(start) = u32::try_from(hash >> 32_u32) else {
+        unreachable!("the high half of 64 bits is 32 bits")
+    };
+    usize_from_u32(start)
+}
+
+/// Returns `true` if `slot` holds `key`. One branch for the three fields: the differences are
+/// combined before they are tested.
+#[inline]
+fn interner_slot_matches(slot: &InternerSlot, key: &InternerKey) -> bool {
+    (slot.head ^ key.head) | (slot.tail ^ key.tail) | u64::from(slot.length ^ key.length) == 0
 }
 
 /// A reference to a value that is known to be unique, so equality and hashing use its address.
@@ -842,6 +1102,95 @@ mod tests {
         let mut interner = Interner::with_capacity(&arena, 2);
         let long = "x".repeat(arena.chunk_capacity() + 1);
         let _symbol = interner.intern(&long);
+    }
+
+    /// Interns strings of every length from 0 to 40 bytes, and for each one a twin that differs
+    /// in a single byte, at every position: every string gets its own symbol and resolves to
+    /// itself, whichever branch builds its key (0 to 3 bytes, 4 to 7, 8 to 16, longer).
+    #[test]
+    fn interner_tells_strings_apart_at_every_length() {
+        let arena = Bump::with_fixed_capacity(64 * 1024);
+        let mut interner = Interner::with_capacity(&arena, 1024);
+        let mut expected_count = 0_u32;
+        for length in 0..=40_usize {
+            let base: String = ('a'..='z').chain('A'..='Z').take(length).collect();
+            let symbol = interner.intern(&base);
+            expected_count += 1;
+            assert_eq!(interner.resolve(symbol), base, "a string of {length} bytes resolves");
+            for position in 0..length {
+                let mut twin = base.clone();
+                twin.replace_range(position..=position, "#");
+                assert!(interner.get(&twin).is_none(), "the twin at {position} is new");
+                let twin_symbol = interner.intern(&twin);
+                expected_count += 1;
+                assert_ne!(twin_symbol, symbol, "a twin of {length} bytes has its own symbol");
+                assert_eq!(interner.resolve(twin_symbol), twin, "the twin resolves to itself");
+            }
+            assert_eq!(interner.intern(&base), symbol, "the string keeps its symbol");
+        }
+        assert_eq!(interner.len(), expected_count, "one symbol per distinct string");
+    }
+
+    /// Fills an interner to its capacity, the fullest its table gets, where probes are longest
+    /// and wrap around the end of the table: every string is still found, with its symbol, and
+    /// a string that was never interned is not.
+    #[test]
+    fn interner_finds_every_string_when_full() {
+        let arena = Bump::with_fixed_capacity(64 * 1024);
+        for capacity in [1_u32, 2, 3, 127, 128, 129, 1000] {
+            let mut interner = Interner::with_capacity(&arena, capacity);
+            for index in 0..capacity {
+                let symbol = interner.intern(&format!("name_{index}"));
+                assert_eq!(symbol.as_u32(), index, "symbols count up from zero");
+            }
+            assert_eq!(interner.len(), capacity, "the interner is full");
+            for index in 0..capacity {
+                let found = interner.get(&format!("name_{index}"));
+                assert_eq!(found.map(Symbol::as_u32), Some(index), "a full table finds it");
+            }
+            assert!(interner.get("name_").is_none(), "a prefix of the names is not interned");
+            assert!(interner.get(&format!("name_{capacity}")).is_none(), "one past the last");
+        }
+    }
+
+    /// Interns long strings that share their first 8 bytes, their last 8 bytes and their length,
+    /// and differ only in the middle, which the key covers by a digest: each gets its own symbol.
+    #[test]
+    fn interner_tells_long_strings_apart_by_their_middle() {
+        let arena = Bump::with_fixed_capacity(4096);
+        let mut interner = Interner::with_capacity(&arena, 32);
+        let first = interner.intern("/usr/include/first/vulcan/layout.h");
+        let second = interner.intern("/usr/include/other/vulcan/layout.h");
+        assert_ne!(first, second, "the middles differ");
+        assert_eq!(interner.intern("/usr/include/first/vulcan/layout.h"), first, "a long hit");
+        assert_eq!(interner.get("/usr/include/other/vulcan/layout.h"), Some(second), "a long get");
+        assert!(interner.get("/usr/include/third/vulcan/layout.h").is_none(), "a long miss");
+        assert_eq!(interner.resolve(second), "/usr/include/other/vulcan/layout.h");
+        assert_eq!(interner.len(), 2, "two distinct long strings");
+    }
+
+    /// Interns, for every length from 17 to 80 bytes, a string and each copy of it that differs
+    /// in one byte: every position of every length reaches the key or the comparison, so each
+    /// copy gets its own symbol, and interning it again finds that symbol.
+    #[test]
+    fn interner_tells_long_strings_apart_at_every_byte() {
+        let arena = Bump::with_fixed_capacity(512 * 1024);
+        let mut interner = Interner::with_capacity(&arena, 4096);
+        let mut symbol_count = 0;
+        for length in 17..=80_usize {
+            let base = "a".repeat(length);
+            let base_symbol = interner.intern(&base);
+            symbol_count += 1;
+            for position in 0..length {
+                let changed =
+                    format!("{}b{}", "a".repeat(position), "a".repeat(length - position - 1));
+                let symbol = interner.intern(&changed);
+                symbol_count += 1;
+                assert_ne!(symbol, base_symbol, "byte {position} of {length} tells them apart");
+                assert_eq!(interner.intern(&changed), symbol, "a long string is found again");
+            }
+        }
+        assert_eq!(interner.len(), symbol_count, "one symbol per distinct string");
     }
 
     /// Pre-fills an interner with a repeated string, which would shift every later symbol.

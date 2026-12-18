@@ -89,25 +89,21 @@ impl Span {
 
     /// Returns the start offset.
     ///
-    /// # Panics
-    ///
-    /// Panics only if the span ends before it starts, which [`new`](Self::new) rules out.
+    /// Holds no assertion: [`new`](Self::new) alone builds a span and checks its order, and a
+    /// check here would run for every span a loop reads.
     #[inline]
     #[must_use = "an accessor has no side effect"]
     pub const fn start(self) -> u32 {
-        assert!(self.start <= self.end, "a span never ends before it starts");
         self.start
     }
 
     /// Returns the end offset (exclusive).
     ///
-    /// # Panics
-    ///
-    /// Panics only if the span ends before it starts, which [`new`](Self::new) rules out.
+    /// Holds no assertion: [`new`](Self::new) alone builds a span and checks its order, and a
+    /// check here would run for every span a loop reads.
     #[inline]
     #[must_use = "an accessor has no side effect"]
     pub const fn end(self) -> u32 {
-        assert!(self.start <= self.end, "a span never ends before it starts");
         self.end
     }
 
@@ -127,13 +123,11 @@ impl Span {
 
     /// Returns `true` if the span covers no bytes.
     ///
-    /// # Panics
-    ///
-    /// Panics only if the span ends before it starts, which [`new`](Self::new) rules out.
+    /// Holds no assertion: [`new`](Self::new) alone builds a span and checks its order, and a
+    /// check here would run for every span a loop reads.
     #[inline]
     #[must_use = "an accessor has no side effect"]
     pub const fn is_empty(self) -> bool {
-        assert!(self.start <= self.end, "a span never ends before it starts");
         self.start == self.end
     }
 
@@ -157,13 +151,11 @@ impl Span {
 
     /// Returns the span as a `usize` range, to slice the source text.
     ///
-    /// # Panics
-    ///
-    /// Panics only if the span ends before it starts, which [`new`](Self::new) rules out.
+    /// Holds no assertion: [`new`](Self::new) alone builds a span and checks its order, and a
+    /// check here would run for every span a loop reads.
     #[inline]
     #[must_use = "a conversion has no side effect"]
     pub const fn range(self) -> Range<usize> {
-        assert!(self.start <= self.end, "a span never ends before it starts");
         usize_from_u32(self.start)..usize_from_u32(self.end)
     }
 }
@@ -175,7 +167,6 @@ impl Hash for Span {
     where
         State: Hasher,
     {
-        assert!(self.start <= self.end, "a span never ends before it starts");
         // Equal spans have equal offsets, so they write equal integers, as `Hash` requires.
         state.write_u64((u64::from(self.end) << 32_u32) | u64::from(self.start));
     }
