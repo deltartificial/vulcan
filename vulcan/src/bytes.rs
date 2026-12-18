@@ -276,6 +276,12 @@ impl<'input> Cursor<'input> {
     pub fn skip_past_finder(&mut self, finder: &memmem::Finder<'_>) -> bool {
         let needle = finder.needle();
         assert!(!needle.is_empty(), "an empty needle matches everywhere");
+        // A delimiter is usually near: look at the next bytes in place before calling the
+        // searcher, whose call costs more than a short comment takes to scan.
+        if let Some(near) = cursor_skip_past_finder_near(&Search { haystack: self.rest, needle }) {
+            let _skipped = self.advance(near + needle.len());
+            return true;
+        }
         let Some(start) = finder.find(self.rest) else {
             cold_path();
             let _rest = self.advance(self.rest.len());
@@ -304,14 +310,64 @@ impl<'input> Cursor<'input> {
     }
 }
 
+/// The number of 8-byte words that [`cursor_skip_past_finder_near`] looks at.
+const NEAR_WORD_COUNT: usize = 8;
+
+/// The lowest bit of every byte of a word.
+const WORD_BYTES_LOW: u64 = 0x0101_0101_0101_0101;
+
+/// The highest bit of every byte of a word.
+const WORD_BYTES_HIGH: u64 = 0x8080_8080_8080_8080;
+
+/// Bytes to search for in others.
+#[derive(Debug, Clone, Copy)]
+struct Search<'bytes> {
+    /// The bytes searched.
+    haystack: &'bytes [u8],
+    /// The bytes searched for, never empty.
+    needle: &'bytes [u8],
+}
+
+/// Returns the offset of the first occurrence of the needle in the next 64 bytes searched, or
+/// `None` if a searcher has to decide: the needle is not there, the first byte of the needle
+/// occurs without the rest, or the bytes left do not fill a word.
+///
+/// Eight bytes per step, in a register: the bytes equal to the first byte of the needle are
+/// found with three operations on the whole word, with no table and no call.
+#[inline]
+fn cursor_skip_past_finder_near(search: &Search<'_>) -> Option<usize> {
+    let Search { haystack: bytes, needle } = *search;
+    let &first = needle.first()?;
+    let (words, _rest) = bytes.as_chunks::<8>();
+    let pattern = WORD_BYTES_LOW.wrapping_mul(u64::from(first));
+    for (word_index, &word) in words.iter().take(NEAR_WORD_COUNT).enumerate() {
+        // A byte of `difference` is zero where the input holds `first`. Subtracting one from
+        // every byte borrows into the high bit of a zero byte, and of no byte below the first
+        // zero byte, so the lowest high bit set marks the first occurrence.
+        let difference = u64::from_le_bytes(word) ^ pattern;
+        let zeros = difference.wrapping_sub(WORD_BYTES_LOW) & !difference & WORD_BYTES_HIGH;
+        if zeros != 0 {
+            let offset = word_index * 8 + usize_from_u32(zeros.trailing_zeros() >> 3_u32);
+            assert!(bytes[offset] == first, "the marked byte is the first byte of the needle");
+            // Compared in place: a call to `memcmp` for a two-byte delimiter costs more than the
+            // scan that found its first byte.
+            let tail = &bytes[offset..];
+            let complete = tail.len() >= needle.len();
+            let matches =
+                tail.iter().zip(needle).all(|(input_byte, needle_byte)| input_byte == needle_byte);
+            return if complete { matches.then_some(offset) } else { None };
+        }
+    }
+    None
+}
+
 /// Returns the length of the longest prefix of `bytes` whose bytes all satisfy `predicate`.
 ///
 /// The hot loop of [`Cursor::eat_while`], over a plain slice so the compiler need not prove that
 /// the cursor stays unchanged while the predicate runs.
 ///
-/// Eight bytes per iteration: the counter update and the loop branch are shared by eight bytes,
-/// and a run still stops at its first failing byte, so a short one (a single space) costs no
-/// extra lookup.
+/// Eight bytes per iteration of the outer loop: the compiler unrolls the inner one, so the loop
+/// branch is shared by eight bytes, and a run still stops at its first failing byte.
 #[inline]
 fn cursor_eat_while_length<Predicate>(bytes: &[u8], mut predicate: Predicate) -> usize
 where
@@ -319,59 +375,24 @@ where
 {
     let (octets, rest) = bytes.as_chunks::<8>();
     let mut length = 0_usize;
-    for &octet in octets {
-        let matched = cursor_eat_while_length_octet(octet, &mut predicate);
-        if matched < 8 {
-            return length + matched;
+    for octet in octets {
+        for &byte in octet {
+            if predicate(byte) {
+                length += 1;
+            } else {
+                return length;
+            }
         }
-        length += 8;
     }
-    let (pairs, tail) = rest.as_chunks::<2>();
-    for &pair in pairs {
-        let matched = cursor_eat_while_pair(pair, &mut predicate);
-        if matched < 2 {
-            return length + matched;
-        }
-        length += 2;
-    }
-    if let Some(&last) = tail.first() {
-        if predicate(last) {
+    for &byte in rest {
+        if predicate(byte) {
             length += 1;
+        } else {
+            return length;
         }
     }
-    assert!(length <= bytes.len(), "the matched prefix lies in the bytes");
+    assert!(length == bytes.len(), "every byte matched");
     length
-}
-
-/// Returns how many of the eight bytes of `octet`, from the first, satisfy `predicate`.
-#[inline]
-fn cursor_eat_while_length_octet<Predicate>(octet: [u8; 8], predicate: &mut Predicate) -> usize
-where
-    Predicate: FnMut(u8) -> bool,
-{
-    let [byte_0, byte_1, byte_2, byte_3, byte_4, byte_5, byte_6, byte_7] = octet;
-    let mut matched = 0_usize;
-    for pair in [[byte_0, byte_1], [byte_2, byte_3], [byte_4, byte_5], [byte_6, byte_7]] {
-        let pair_matched = cursor_eat_while_pair(pair, predicate);
-        matched += pair_matched;
-        if pair_matched < 2 {
-            break;
-        }
-    }
-    assert!(matched <= octet.len(), "at most the whole octet matches");
-    matched
-}
-
-/// Returns how many of the two bytes of `pair`, from the first, satisfy `predicate`.
-#[inline]
-fn cursor_eat_while_pair<Predicate>(pair: [u8; 2], predicate: &mut Predicate) -> usize
-where
-    Predicate: FnMut(u8) -> bool,
-{
-    let [first, second] = pair;
-    let matched = if predicate(first) { if predicate(second) { 2 } else { 1 } } else { 0 };
-    assert!(matched <= pair.len(), "at most the whole pair matches");
-    matched
 }
 
 /// A substring searcher for a fixed needle, built on first use and then shared.
@@ -597,6 +618,65 @@ mod tests {
         let mut short = Cursor::new(b"*");
         assert!(!short.skip_past(b"*/*"), "a needle longer than the input");
         assert_eq!(short.offset(), 1, "the rest is consumed");
+    }
+
+    /// Skips past a needle placed at every offset from 0 to 80 of an input of 96 bytes, which
+    /// covers each byte of the words scanned in place, the word boundaries, and the offsets past
+    /// 64 bytes that only the searcher reaches: the cursor always stops right after the needle.
+    #[test]
+    fn skip_past_finds_the_needle_at_every_offset() {
+        for offset in 0..=80_usize {
+            let mut input = [b'.'; 96];
+            input[offset] = b'*';
+            input[offset + 1] = b'/';
+            let mut cursor = Cursor::new(&input);
+            assert!(cursor.skip_past(b"*/"), "the needle at {offset} is found");
+            assert_eq!(usize_from_u32(cursor.offset()), offset + 2, "the cursor is past it");
+        }
+    }
+
+    /// Puts the first byte of the needle, alone, before the needle itself, at every distance
+    /// from 1 to 70 bytes: the lone byte must not end the search, near or far.
+    #[test]
+    fn skip_past_ignores_a_lone_first_byte() {
+        for distance in 1..=70_usize {
+            let mut input = [b'.'; 96];
+            input[3] = b'*';
+            input[3 + distance] = b'*';
+            input[4 + distance] = b'/';
+            let mut cursor = Cursor::new(&input);
+            assert!(cursor.skip_past(b"*/"), "the needle {distance} bytes later is found");
+            assert_eq!(usize_from_u32(cursor.offset()), 5 + distance, "the cursor is past it");
+        }
+    }
+
+    /// Searches inputs of every length from 0 to 24 bytes that end with the first byte of the
+    /// needle, or hold no byte of it: a needle cut off by the end is never found, whether the
+    /// input fills a word or not, and the cursor consumes the rest.
+    #[test]
+    fn skip_past_refuses_a_needle_cut_off_at_every_length() {
+        for length in 0..=24_usize {
+            let mut input = vec![b'.'; length];
+            if let Some(last) = input.last_mut() {
+                *last = b'*';
+            }
+            let mut cursor = Cursor::new(&input);
+            assert!(!cursor.skip_past(b"*/"), "no needle in {length} bytes");
+            assert!(cursor.is_eof(), "a missing needle consumes the rest");
+        }
+    }
+
+    /// Skips past needles of one, three and nine bytes, longer and shorter than the two-byte
+    /// delimiter, placed across a word boundary: each is matched whole.
+    #[test]
+    fn skip_past_matches_needles_of_other_lengths() {
+        let input = b"......-->......0123456789abcdef!";
+        for needle in [&b"-"[..], b"-->", b"789abcdef"] {
+            let mut cursor = Cursor::new(input);
+            assert!(cursor.skip_past(needle), "the needle is found");
+            let consumed = &input[..usize_from_u32(cursor.offset())];
+            assert!(consumed.ends_with(needle), "the cursor stops right after the needle");
+        }
     }
 
     /// Scans a line comment, a string and an unterminated block comment, the way a lexer does,
