@@ -16,9 +16,12 @@
 //!   of a pool with one thread, which has no worker at all.
 //! - **Batches in a row start at once.** A worker looks for the next batch for some tens of
 //!   microseconds before it sleeps, because waking a thread takes the operating system longer than
-//!   a small batch takes to map. The threads claim the items with one atomic operation, in chunks
-//!   that shrink as the batch empties, so no thread waits for a lock or for a slow core that holds
-//!   the last chunk.
+//!   a small batch takes to map.
+//! - **No word is written by every thread.** Each thread takes its items from a range of its own,
+//!   one at a time, and a thread without items steals half the range of another. A count that every
+//!   thread updates would move between the cores on every claim, which costs more than a cheap item
+//!   takes to map. A slow core delays the end of a batch by one item, since the others steal the
+//!   rest of its range.
 //!
 //! Collections have a fixed capacity: a [`ShardedMap`] allocates every shard when it is created
 //! and asserts on every insert that the shard stays within it.
@@ -61,7 +64,7 @@ use core::{
     hint, iter, mem,
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 use parking_lot::{Condvar, Mutex};
@@ -71,15 +74,6 @@ use std::{collections::hash_map::Entry, io, thread};
 /// A suggested value for [`PoolConfig::parallel_item_count_min`]: below this many cheap items,
 /// waking the workers and sharing the work costs more than mapping them on the current thread.
 pub const PARALLEL_LEN_MIN: u32 = 64;
-
-/// A thread claims one part in this many, for each thread of the pool, of the items no thread
-/// claimed yet, and at least one item.
-///
-/// Chunks therefore shrink as the batch empties. The first are large, so claims are rare while
-/// there is plenty of work. The last hold one item, so a thread that finishes early takes over
-/// from a slower one, and a slow core, which may need three times as long for an item, delays
-/// the end of the batch by one item and not by a whole chunk.
-const CLAIM_DIVISOR_PER_THREAD: u32 = 2;
 
 /// The number of times a thread looks for work before it sleeps: a worker for the next batch,
 /// the caller for the last output of the current one.
@@ -93,7 +87,6 @@ const SPIN_ROUND_COUNT: u32 = 4096;
 
 // A pooled batch shares work between at least two items.
 const _: () = assert!(PARALLEL_LEN_MIN >= 2, "a parallel run needs two items to share");
-const _: () = assert!(CLAIM_DIVISOR_PER_THREAD >= 1, "a claim divides by at least one");
 
 /// The number of threads of a [`WorkerPool`], the caller's thread included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +186,51 @@ struct Progress {
     panicked: bool,
 }
 
+/// A value alone on its cache lines, so that the thread that writes it does not slow down the
+/// threads that read or write its neighbours.
+///
+/// 128 bytes: the line of the Apple processors, and two lines elsewhere, where a processor that
+/// fetches a line often fetches the next one too.
+#[derive(Debug)]
+#[repr(align(128))]
+struct CacheLine<Value>(Value);
+
+/// The items of the current batch that one thread holds and has not started: the indices from
+/// `next` up to `end`. Its owner takes them at `next`, a thief at `end`.
+///
+/// It is stored as one word, so a take and a steal each change it in one atomic operation,
+/// and both stay consistent whatever the other threads do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ItemRange {
+    /// The index of the next item its owner takes.
+    next: u32,
+    /// One past the index of the last item.
+    end: u32,
+}
+
+impl ItemRange {
+    /// Reads a range from its word: `next` in the low half, `end` in the high half.
+    fn from_word(word: u64) -> Self {
+        let (Ok(next), Ok(end)) =
+            (u32::try_from(word & u64::from(u32::MAX)), u32::try_from(word >> 32_u32))
+        else {
+            unreachable!("each half of 64 bits is 32 bits")
+        };
+        Self { next, end }
+    }
+
+    /// Returns the word that holds the range.
+    fn to_word(self) -> u64 {
+        (u64::from(self.end) << 32_u32) | u64::from(self.next)
+    }
+
+    /// Returns the number of items of the range.
+    fn item_count(self) -> u32 {
+        assert!(self.next <= self.end, "a range ends after its next item");
+        self.end - self.next
+    }
+}
+
 /// What the threads of a [`WorkerPool`] share, allocated once when the pool is created.
 struct Shared<Context, Item, Output> {
     /// The function, its context and the start handler.
@@ -203,14 +241,17 @@ struct Shared<Context, Item, Output> {
     /// One slot per item of the largest batch: the thread that claimed an item fills its slot,
     /// the caller empties them in order.
     outputs: Slots<Output>,
-    /// The number of items of the current batch that no thread claimed yet. A thread claims the
-    /// last ones: a chunk that ends at `remaining`.
-    remaining: AtomicU32,
-    /// The number of items of the current batch whose output is not written yet.
-    pending: AtomicU32,
-    /// A thread claims one part in this many of the unclaimed items: at least one, since the
-    /// pool has at least one thread.
-    claim_divisor: u32,
+    /// One [`ItemRange`] per thread, the caller's first: the items it holds and has not started.
+    /// Only its owner fills an empty range; the other threads only steal from its end.
+    ranges: Box<[CacheLine<AtomicU64>]>,
+    /// One count per thread, the caller's first: the items of the current batch whose output
+    /// the thread has written and reported. The batch is complete when they add up to it.
+    done: Box<[CacheLine<AtomicU32>]>,
+    /// The number of the current batch, which tells a waiting worker that a new one started.
+    epoch: CacheLine<AtomicU32>,
+    /// Set while the caller sleeps until the batch is complete, so that only then a thread that
+    /// reports its items takes the lock and signals.
+    caller_asleep: CacheLine<AtomicBool>,
     /// Which workers are ready, and whether the pool stops or a worker panicked.
     progress: Mutex<Progress>,
     /// Signalled when a batch starts or the pool stops: the workers wait on it.
@@ -283,13 +324,19 @@ where
         let slot_count = usize_from_u32(config.batch_item_count_max);
         let thread_count = config.thread_count_resolved();
         let worker_count = thread_count - 1;
+        let thread_slot_count = usize_from_u32(thread_count);
         let shared = Arc::new(Shared {
             work,
             inputs: iter::repeat_with(|| Mutex::new(None)).take(slot_count).collect(),
             outputs: iter::repeat_with(|| Mutex::new(None)).take(slot_count).collect(),
-            remaining: AtomicU32::new(0),
-            pending: AtomicU32::new(0),
-            claim_divisor: thread_count * CLAIM_DIVISOR_PER_THREAD,
+            ranges: iter::repeat_with(|| CacheLine(AtomicU64::new(0)))
+                .take(thread_slot_count)
+                .collect(),
+            done: iter::repeat_with(|| CacheLine(AtomicU32::new(0)))
+                .take(thread_slot_count)
+                .collect(),
+            epoch: CacheLine(AtomicU32::new(0)),
+            caller_asleep: CacheLine(AtomicBool::new(false)),
             progress: Mutex::new(Progress::IDLE),
             batch_started: Condvar::new(),
             batch_advanced: Condvar::new(),
@@ -412,23 +459,32 @@ where
             let previous = slot.lock().replace(item);
             assert!(previous.is_none(), "an input slot is empty between batches");
         }
-        // Acquire: pairs with the release of the thread that wrote the last output.
-        assert_eq!(shared.pending.load(Ordering::Acquire), 0, "the last batch is complete");
-        assert_eq!(shared.remaining.load(Ordering::Acquire), 0, "the last batch is claimed");
-        // Release: a thread that sees the items to claim also sees the count of the outputs
-        // to write, and the items in their slots. `remaining` is stored last: it starts the
-        // batch.
-        shared.pending.store(item_count, Ordering::Release);
-        shared.remaining.store(item_count, Ordering::Release);
-        // A worker checks `remaining` under this lock before it sleeps: once the lock was taken
+        // The whole batch starts in the range of the caller, which is the only thread that
+        // fills it: the workers steal from there, and then from each other.
+        let own = &shared.ranges[0].0;
+        // Acquire: pairs with the release of the thread that stole its last item.
+        let left = ItemRange::from_word(own.load(Ordering::Acquire));
+        assert_eq!(left.item_count(), 0, "the last batch is claimed");
+        // Sequentially consistent, like every access to the counts: see `map_pooled_wait`. They
+        // are reset before the items can be taken, so no count of this batch is lost.
+        for done in &shared.done {
+            done.0.store(0, Ordering::SeqCst);
+        }
+        // Release: a thread that sees the items also sees them in their slots, and the counts
+        // reset.
+        own.store(ItemRange { next: 0, end: item_count }.to_word(), Ordering::Release);
+        // Release: the batch is in place before a worker hears of it. The number wraps: only
+        // a change of it matters.
+        let _epoch_before = shared.epoch.0.fetch_add(1, Ordering::Release);
+        // A worker checks the epoch under this lock before it sleeps: once the lock was taken
         // here, every worker either saw the batch or sleeps and is woken.
         {
             let _progress = shared.progress.lock();
         }
         let _woken = shared.batch_started.notify_all();
-        work_batch(shared);
+        work_batch(shared, 0);
 
-        map_pooled_wait(shared);
+        map_pooled_wait(shared, item_count);
         for slot in shared.outputs.iter().take(usize_from_u32(item_count)) {
             let Some(output) = slot.lock().take() else {
                 unreachable!("a complete batch has every output");
@@ -439,21 +495,36 @@ where
     }
 }
 
+/// Returns the number of items of the current batch that the threads reported as done.
+fn map_pooled_wait_done<Context, Item, Output>(shared: &Shared<Context, Item, Output>) -> u32 {
+    // Sequentially consistent: see `map_pooled_wait`. The counts only grow during a batch, so
+    // a sum read while they change is at most the number of items done.
+    let done_count = shared.done.iter().map(|done| done.0.load(Ordering::SeqCst)).sum();
+    assert!(usize_from_u32(done_count) <= shared.inputs.len(), "an item is done once");
+    done_count
+}
+
 /// Waits until every output of the current batch is written: looks for a while, since the
-/// last chunks finish within microseconds, then sleeps until the last thread signals.
-fn map_pooled_wait<Context, Item, Output>(shared: &Shared<Context, Item, Output>) {
+/// last items finish within microseconds, then sleeps until a thread signals.
+///
+/// The caller sets `caller_asleep` and then reads the counts; a thread adds to its count and
+/// then reads `caller_asleep`. With sequentially consistent accesses one of the two sees the
+/// other: either the caller sees the batch complete and does not sleep, or the thread sees the
+/// flag, takes the lock, which the caller holds until it sleeps, and wakes it.
+fn map_pooled_wait<Context, Item, Output>(shared: &Shared<Context, Item, Output>, item_count: u32) {
+    assert!(item_count > 0, "a pooled batch holds items");
     for _ in 0..SPIN_ROUND_COUNT {
-        // Acquire: pairs with the release of the thread that wrote the last output.
-        if shared.pending.load(Ordering::Acquire) == 0 {
+        if map_pooled_wait_done(shared) == item_count {
             return;
         }
         hint::spin_loop();
     }
+    shared.caller_asleep.0.store(true, Ordering::SeqCst);
     let mut progress = shared.progress.lock();
     shared.batch_advanced.wait_while(&mut progress, |current| {
-        // Acquire: as above.
-        if current.panicked { false } else { shared.pending.load(Ordering::Acquire) > 0 }
+        if current.panicked { false } else { map_pooled_wait_done(shared) != item_count }
     });
+    shared.caller_asleep.0.store(false, Ordering::SeqCst);
     assert!(!progress.panicked, "the function of a `WorkerPool` panicked on a worker");
 }
 
@@ -523,111 +594,185 @@ fn new_worker<Context, Item, Output>(shared: &Shared<Context, Item, Output>, wor
     }
     let _woken = shared.batch_advanced.notify_all();
 
-    assert!(shared.claim_divisor > 0, "a pool has at least one thread");
+    // The caller is thread 0.
+    let thread_index = worker_index + 1;
+    assert!(usize_from_u32(thread_index) < shared.ranges.len(), "every thread has a range");
+    let mut epoch_seen = 0_u32;
     // Bounded: one round per batch or wake-up, more than a thread lives through.
     for _ in 0..u64::MAX {
-        if new_worker_wait(shared) {
-            work_batch(shared);
-        } else {
+        let Some(epoch) = new_worker_wait(shared, epoch_seen) else {
             return;
-        }
+        };
+        epoch_seen = epoch;
+        work_batch(shared, thread_index);
     }
 }
 
-/// Waits for a batch with items to claim: looks for a while, then sleeps until a batch starts.
-/// Returns whether there is one, and `false` once the pool stops.
-fn new_worker_wait<Context, Item, Output>(shared: &Shared<Context, Item, Output>) -> bool {
+/// Waits for a batch other than number `epoch_seen`: looks for a while, then sleeps until a
+/// batch starts. Returns its number, or nothing once the pool stops.
+fn new_worker_wait<Context, Item, Output>(
+    shared: &Shared<Context, Item, Output>,
+    epoch_seen: u32,
+) -> Option<u32> {
     for _ in 0..SPIN_ROUND_COUNT {
         // Acquire: pairs with the release of the caller that started the batch.
-        if shared.remaining.load(Ordering::Acquire) > 0 {
-            return true;
+        let epoch = shared.epoch.0.load(Ordering::Acquire);
+        if epoch != epoch_seen {
+            return Some(epoch);
         }
         hint::spin_loop();
     }
     let mut progress = shared.progress.lock();
     progress.worker_asleep_count += 1;
+    assert!(progress.worker_asleep_count <= progress.worker_ready_count, "only workers sleep");
     shared.batch_started.wait_while(&mut progress, |current| {
-        // Acquire: as above. The caller stores `remaining`, then takes the lock, then signals:
-        // a batch stored before this check is seen, one stored after it wakes this thread.
-        if current.stopping { false } else { shared.remaining.load(Ordering::Acquire) == 0 }
+        // Acquire: as above. The caller changes the epoch, then takes the lock, then signals:
+        // a batch started before this check is seen, one started after it wakes this thread.
+        if current.stopping { false } else { shared.epoch.0.load(Ordering::Acquire) == epoch_seen }
     });
     assert!(progress.worker_asleep_count > 0, "this worker was counted asleep");
-    assert!(progress.worker_asleep_count <= progress.worker_ready_count, "only workers sleep");
     progress.worker_asleep_count -= 1;
-    !progress.stopping
+    // Acquire: as above.
+    if progress.stopping { None } else { Some(shared.epoch.0.load(Ordering::Acquire)) }
 }
 
-/// Claims chunks of the current batch and maps their items, until no chunk is left.
+/// Takes items of the current batch one by one and maps them, until no thread has any left,
+/// then reports how many this thread mapped.
 ///
 /// The caller of `map` and the workers all run this. A thread that arrives after the batch is
-/// fully claimed finds no chunk and returns.
-fn work_batch<Context, Item, Output>(shared: &Shared<Context, Item, Output>) {
+/// fully taken finds no item and returns. A thread that maps an item reports it before the
+/// batch can complete, so it never carries a count into the next batch.
+fn work_batch<Context, Item, Output>(shared: &Shared<Context, Item, Output>, thread_index: u32) {
     let work = &shared.work;
     assert_eq!(shared.inputs.len(), shared.outputs.len(), "one output slot per input slot");
-    // Bounded: every round claims at least one item. A worker that is still here when the
-    // next batch starts claims from it, and one that runs out of rounds comes back.
+    assert_eq!(shared.ranges.len(), shared.done.len(), "one count per range");
+    assert!(usize_from_u32(thread_index) < shared.done.len(), "every thread has a count");
+    let mut done_item_count = 0_u32;
+    // Bounded: every round takes one item, and a batch has at most one per slot.
     for _ in 0..=shared.inputs.len() {
-        let Some(chunk) = work_batch_claim(shared) else {
-            return;
+        let Some(item_index) = work_batch_take(shared, thread_index) else {
+            break;
         };
-        let chunk_item_count = u32_from_usize(chunk.len());
-        for index in chunk {
-            // The locks are never contended: an index belongs to the thread that claimed it.
-            let Some(item) = shared.inputs[index].lock().take() else {
-                unreachable!("a claimed item is in its slot");
-            };
-            let output = (work.map)(&work.context, item);
-            let previous = shared.outputs[index].lock().replace(output);
-            assert!(previous.is_none(), "an output is written once");
-        }
-        work_batch_finish(shared, chunk_item_count);
+        let index = usize_from_u32(item_index);
+        // The locks are never contended: an index belongs to the thread that took it.
+        let Some(item) = shared.inputs[index].lock().take() else {
+            unreachable!("a taken item is in its slot");
+        };
+        let output = (work.map)(&work.context, item);
+        let previous = shared.outputs[index].lock().replace(output);
+        assert!(previous.is_none(), "an output is written once");
+        done_item_count += 1;
+    }
+    if done_item_count > 0 {
+        // Sequentially consistent, then the report reads the flag: see `map_pooled_wait`.
+        let done = &shared.done[usize_from_u32(thread_index)].0;
+        let done_before = done.fetch_add(done_item_count, Ordering::SeqCst);
+        assert!(
+            usize_from_u32(done_before) < shared.inputs.len(),
+            "a batch holds at most one item per slot"
+        );
+        work_batch_report(shared);
     }
 }
 
-/// Claims the last unclaimed items of the current batch, one part in `claim_divisor` of them,
-/// or nothing if every item is claimed.
-fn work_batch_claim<Context, Item, Output>(
+/// Takes the next item of the range of thread `thread_index`, or steals one from another
+/// thread once that range is empty. Returns nothing if no thread has an item left.
+fn work_batch_take<Context, Item, Output>(
     shared: &Shared<Context, Item, Output>,
-) -> Option<Range<usize>> {
-    let divisor = shared.claim_divisor;
-    assert!(divisor > 0, "a pool has at least one thread");
-    // Acquire: the thread that claims an item sees it in its slot, which the caller filled
-    // before it stored the count.
-    let mut remaining = shared.remaining.load(Ordering::Acquire);
-    // Bounded: a round fails only when another thread claimed, or spuriously.
+    thread_index: u32,
+) -> Option<u32> {
+    assert!(usize_from_u32(thread_index) < shared.ranges.len(), "every thread has a range");
+    let own = &shared.ranges[usize_from_u32(thread_index)].0;
+    // Acquire: the thread that takes an item sees it in its slot, which the caller filled
+    // before it stored the range.
+    let mut word = own.load(Ordering::Acquire);
+    // Bounded: a round fails only when a thief changed the range, or spuriously.
     for _ in 0..u32::MAX {
-        if remaining == 0 {
-            return None;
+        let range = ItemRange::from_word(word);
+        if range.item_count() == 0 {
+            break;
         }
-        let start = remaining - remaining.div_ceil(divisor);
-        assert!(start < remaining, "a claim holds at least one item");
-        // One word holds the whole claim state, so a claim is consistent whatever the other
-        // threads do, even if a new batch starts in between. Acquire and release: as above.
-        match shared.remaining.compare_exchange_weak(
-            remaining,
-            start,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Some(usize_from_u32(start)..usize_from_u32(remaining)),
-            Err(current) => remaining = current,
+        let rest = ItemRange { next: range.next + 1, end: range.end };
+        // Acquire and release: as above.
+        let swapped =
+            own.compare_exchange_weak(word, rest.to_word(), Ordering::AcqRel, Ordering::Acquire);
+        match swapped {
+            Ok(_) => return Some(range.next),
+            Err(current) => word = current,
+        }
+    }
+    work_batch_take_steal(shared, thread_index)
+}
+
+/// Steals the upper half of the first range that holds an item, keeps its first item to map
+/// now and leaves the others in the range of thread `thread_index`, where other threads can
+/// steal them in turn. Returns nothing if every range is empty.
+fn work_batch_take_steal<Context, Item, Output>(
+    shared: &Shared<Context, Item, Output>,
+    thread_index: u32,
+) -> Option<u32> {
+    let thread_count = shared.ranges.len();
+    let own_index = usize_from_u32(thread_index);
+    assert!(own_index < thread_count, "every thread has a range");
+    // The victims in order from the next thread on, so that the thieves spread out.
+    let victims = shared.ranges.iter().cycle().skip(own_index + 1).take(thread_count - 1);
+    for victim in victims {
+        if let Some(stolen) = work_batch_take_steal_half(&victim.0) {
+            return Some(work_batch_take_steal_keep(shared, thread_index, stolen));
         }
     }
     None
 }
 
-/// Counts the items of a mapped chunk as done, and wakes the caller after the last one.
-fn work_batch_finish<Context, Item, Output>(
+/// Removes the upper half of the items of the range `victim`, at least one, and returns their
+/// indices, or nothing if the range is empty.
+fn work_batch_take_steal_half(victim: &AtomicU64) -> Option<Range<u32>> {
+    // Acquire: as in `work_batch_take`.
+    let mut word = victim.load(Ordering::Acquire);
+    // Bounded: a round fails only when another thread changed the range, or spuriously.
+    for _ in 0..u32::MAX {
+        let range = ItemRange::from_word(word);
+        if range.item_count() == 0 {
+            return None;
+        }
+        let kept = ItemRange { next: range.next, end: range.end - range.item_count().div_ceil(2) };
+        assert!(kept.end < range.end, "a theft holds at least one item");
+        assert!(kept.next <= kept.end, "a theft leaves the items below it");
+        let swapped =
+            victim.compare_exchange_weak(word, kept.to_word(), Ordering::AcqRel, Ordering::Acquire);
+        match swapped {
+            Ok(_) => return Some(kept.end..range.end),
+            Err(current) => word = current,
+        }
+    }
+    None
+}
+
+/// Leaves all the stolen items but the first in the range of thread `thread_index`, and
+/// returns the first.
+///
+/// That range is empty, and stays so until its thread fills it here: the caller of `map` only
+/// fills its own, and the other threads only shrink a range that holds items.
+fn work_batch_take_steal_keep<Context, Item, Output>(
     shared: &Shared<Context, Item, Output>,
-    chunk_item_count: u32,
-) {
-    assert!(chunk_item_count > 0, "a claimed chunk holds at least one item");
-    // Release: the caller that reads zero sees every output in its slot.
-    let pending_before = shared.pending.fetch_sub(chunk_item_count, Ordering::AcqRel);
-    assert!(pending_before >= chunk_item_count, "an item is done once");
-    if pending_before == chunk_item_count {
-        // The caller checks `pending` under this lock before it sleeps: once the lock was
-        // taken here, the caller either saw the batch complete or sleeps and is woken.
+    thread_index: u32,
+    stolen: Range<u32>,
+) -> u32 {
+    assert!(stolen.start < stolen.end, "a theft holds at least one item");
+    let own = &shared.ranges[usize_from_u32(thread_index)].0;
+    let rest = ItemRange { next: stolen.start + 1, end: stolen.end };
+    // Release: a thief of these items sees them in their slots.
+    let before = ItemRange::from_word(own.swap(rest.to_word(), Ordering::AcqRel));
+    assert_eq!(before.item_count(), 0, "only its owner fills an empty range");
+    stolen.start
+}
+
+/// Wakes the caller if it sleeps: a thread calls this after it added to its count.
+fn work_batch_report<Context, Item, Output>(shared: &Shared<Context, Item, Output>) {
+    // Sequentially consistent, after the count: see `map_pooled_wait`.
+    if shared.caller_asleep.0.load(Ordering::SeqCst) {
+        // The caller checks the counts under this lock before it sleeps: once the lock was
+        // taken here, the caller either saw them or sleeps and is woken.
         {
             let _progress = shared.progress.lock();
         }
@@ -953,6 +1098,67 @@ mod tests {
         let started = &pool.shared.work.context;
         assert_eq!(started[0].load(Ordering::Relaxed), 3, "three workers started");
         assert_eq!(started[1].load(Ordering::Relaxed), 3, "the indices are 0, 1 and 2");
+    }
+
+    /// A range keeps both bounds through its word, at the extremes too.
+    #[test]
+    fn an_item_range_survives_its_word() {
+        for range in [
+            ItemRange { next: 0, end: 0 },
+            ItemRange { next: 0, end: 1 },
+            ItemRange { next: 7, end: 1024 },
+            ItemRange { next: u32::MAX - 1, end: u32::MAX },
+        ] {
+            assert_eq!(ItemRange::from_word(range.to_word()), range);
+        }
+        assert_eq!(ItemRange::from_word(0).item_count(), 0, "a new range is empty");
+    }
+
+    /// Thefts take the upper half of a range, rounded up, until nothing is left: of five
+    /// items the last three, then one of the two left, then the last, then none.
+    #[test]
+    fn a_theft_takes_the_upper_half_of_a_range() {
+        let victim = AtomicU64::new(ItemRange { next: 10, end: 15 }.to_word());
+        assert_eq!(work_batch_take_steal_half(&victim), Some(12..15));
+        assert_eq!(work_batch_take_steal_half(&victim), Some(11..12));
+        assert_eq!(work_batch_take_steal_half(&victim), Some(10..11));
+        assert_eq!(work_batch_take_steal_half(&victim), None);
+        let left = ItemRange::from_word(victim.load(Ordering::Relaxed));
+        assert_eq!(left, ItemRange { next: 10, end: 10 });
+    }
+
+    /// Doubles an item, slowly for the first four of a batch.
+    fn double_unevenly(calls: &AtomicU32, item: u32) -> u32 {
+        let round_count = if item < 4 { 20_000_u32 } else { 1 };
+        for _ in 0..round_count {
+            hint::spin_loop();
+        }
+        double(calls, item)
+    }
+
+    /// Maps batches whose first items take far longer than the others: the threads that finish
+    /// their cheap items take over the rest, every item is mapped once and stays in order.
+    #[test]
+    fn uneven_items_are_mapped_once_and_in_order() {
+        let work = Work { context: AtomicU32::new(0), map: double_unevenly, start_handler: None };
+        let created = WorkerPool::new(&config(4), work);
+        assert!(created.is_ok(), "the system spawns the test threads");
+        let Ok(mut pool) = created else {
+            return;
+        };
+        let mut items = Vec::with_capacity(1024);
+        let mut outputs = Vec::with_capacity(1024);
+        let mut call_count = 0_u32;
+        for batch in 0..64_u32 {
+            let item_count = 64 + batch * 15;
+            items.extend(0..item_count);
+            pool.map(&mut items, &mut outputs);
+            assert!(outputs.iter().copied().eq((0..item_count).map(|item| item * 2)), "in order");
+            outputs.clear();
+            call_count += item_count;
+        }
+        // Relaxed: `map` returned, which joined the batch.
+        assert_eq!(pool.context().load(Ordering::Relaxed), call_count, "once per item");
     }
 
     /// Waits until every worker of `pool` sleeps, and returns whether they all do.
