@@ -275,19 +275,22 @@ impl ThreadArenas {
     #[inline]
     #[must_use = "the arena is only useful to allocate in"]
     pub fn local(&self) -> &Bump {
-        let arena = self.arenas.get_or(|| {
+        self.arenas.get_or(|| {
             // Relaxed: the counter only bounds how many arenas exist, it publishes no memory.
             let arena_count_before = self.arena_count.fetch_add(1, Ordering::Relaxed);
             assert!(
                 arena_count_before < self.capacity.thread_count_max,
                 "more threads than the thread arenas were sized for"
             );
-            Bump::with_fixed_capacity(self.capacity.arena_size_bytes)
-        });
-        let size_bytes = usize_from_u32(self.capacity.arena_size_bytes);
-        let fixed = arena.allocation_limit().is_some_and(|limit_bytes| limit_bytes >= size_bytes);
-        assert!(fixed, "every arena has a fixed capacity that covers its budget");
-        arena
+            // Checked once, when the arena is created: `local` runs for every allocation.
+            let arena = Bump::with_fixed_capacity(self.capacity.arena_size_bytes);
+            let size_bytes = usize_from_u32(self.capacity.arena_size_bytes);
+            let fixed =
+                arena.allocation_limit().is_some_and(|limit_bytes| limit_bytes >= size_bytes);
+            assert!(fixed, "every arena has a fixed capacity that covers its budget");
+            assert!(arena.chunk_capacity() >= size_bytes, "the first chunk covers the budget");
+            arena
+        })
     }
 
     /// Returns the total bytes reserved by all arenas, including unused capacity.
