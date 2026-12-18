@@ -43,7 +43,16 @@ pub const fn usize_from_u32(value: u32) -> usize {
     #[expect(clippy::as_conversions, reason = "lossless: `usize` holds every `u32`, see above")]
     let converted = value as usize;
     assert!(converted <= U32_MAX_AS_USIZE, "a converted `u32` stays within `u32::MAX`");
-    assert!(converted.count_ones() == value.count_ones(), "the conversion keeps every bit");
+    // Checked by converting back, which the compiler folds away: a population count of both
+    // sides stayed in the generated code, two vector instructions on every hot path that
+    // indexes a slice with a `u32`.
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "the assertion above proves that the value fits"
+    )]
+    let round_trip = converted as u32;
+    assert!(round_trip == value, "the conversion keeps every bit");
     converted
 }
 
