@@ -45,12 +45,12 @@ use core::{
     borrow::Borrow,
     cmp::Ordering,
     fmt,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher as _, Hash, Hasher},
     mem,
     ops::Deref,
     ptr,
 };
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use rustc_hash::FxBuildHasher;
 
 crate::newtype_index! {
     /// A handle to a string stored in an [`Interner`].
@@ -302,11 +302,10 @@ impl<'arena> Interner<'arena> {
     #[track_caller]
     pub fn resolve(&self, symbol: Symbol) -> &'arena str {
         let index = usize_from_u32(symbol.as_u32());
-        assert!(index < usize_from_u32(self.capacity), "a symbol lies within the capacity");
+        // The one check a read needs: asking the arena for its size here would cost more than
+        // the read itself.
         assert!(index < self.strings.len(), "the symbol comes from this interner");
-        let string = self.strings[index];
-        assert!(string.len() <= self.arena.allocated_bytes(), "the string lives in the arena");
-        string
+        self.strings[index]
     }
 
     /// Returns the number of distinct strings.
@@ -451,6 +450,185 @@ struct Factors {
     left: u64,
     /// The second factor.
     right: u64,
+}
+
+/// The number of slots of a bucket of a [`ProbeSet`].
+const PROBE_SET_BUCKET_SLOT_COUNT: usize = 4;
+
+/// The tags of a bucket of a [`ProbeSet`]: zero marks an empty slot.
+type ProbeSetTags = [u32; PROBE_SET_BUCKET_SLOT_COUNT];
+
+/// A set with a fixed number of slots, in buckets of four: what the interners of values and of
+/// lists look their entries up in.
+///
+/// A slot has a tag, 32 bits of the hash of its entry that are never zero, and the entry. A
+/// lookup compares the four tags of a bucket at once, which are in the table, and only then
+/// an entry, which is behind a reference: a hit reads one bucket and one entry, with no branch
+/// that depends on where in the bucket the entry is. At most half of the slots are taken, so a
+/// full bucket, which sends the lookup to the next one, is rare.
+#[derive(Debug)]
+struct ProbeSet<Entry> {
+    /// The tags, bucket by bucket.
+    tags: Vec<ProbeSetTags>,
+    /// The entries, in the slots of their tags.
+    entries: Vec<[Option<Entry>; PROBE_SET_BUCKET_SLOT_COUNT]>,
+    /// The number of entries.
+    entry_count: u32,
+}
+
+/// Where a value missing from a [`ProbeSet`] belongs: the hash it was looked up with and the
+/// empty slot the lookup ended on.
+#[derive(Debug, Clone, Copy)]
+struct ProbeSetVacancy {
+    /// The hash of the value.
+    hash: u64,
+    /// The index of the bucket of the empty slot.
+    bucket_index: u32,
+    /// The index of the empty slot in its bucket.
+    slot: u32,
+}
+
+impl<Entry> ProbeSet<Entry>
+where
+    Entry: Copy,
+{
+    /// Creates an empty set for up to `capacity` entries.
+    fn with_capacity(capacity: u32) -> Self {
+        assert!(capacity > 0, "a set holds at least one entry");
+        assert!(capacity <= 1 << 30_u32, "the slots of the table are counted in `u32`");
+        let bucket_count = usize_from_u32(capacity.div_ceil(2).next_power_of_two());
+        let set = Self {
+            tags: vec![[0; PROBE_SET_BUCKET_SLOT_COUNT]; bucket_count],
+            entries: vec![[None; PROBE_SET_BUCKET_SLOT_COUNT]; bucket_count],
+            entry_count: 0,
+        };
+        assert!(set.tags.len().is_power_of_two(), "a hash picks a bucket with a mask");
+        assert_eq!(set.tags.len(), set.entries.len(), "one bucket of entries per bucket of tags");
+        assert_eq!(set.len(), 0, "a new set holds nothing");
+        assert!(
+            set.tags.len() * PROBE_SET_BUCKET_SLOT_COUNT >= usize_from_u32(capacity) * 2,
+            "at most half of the slots are taken"
+        );
+        set
+    }
+
+    /// Returns the number of entries.
+    #[inline]
+    const fn len(&self) -> u32 {
+        self.entry_count
+    }
+
+    /// Returns the entry with this hash that `matches` accepts, or else the empty slot where
+    /// it belongs.
+    #[inline]
+    fn find<Matches>(&self, hash: u64, matches: Matches) -> Result<Entry, ProbeSetVacancy>
+    where
+        Matches: Fn(&Entry) -> bool,
+    {
+        assert!(!self.tags.is_empty(), "a set has at least one bucket");
+        assert_eq!(self.tags.len(), self.entries.len(), "one bucket of entries per bucket of tags");
+        let bucket_mask = self.tags.len() - 1;
+        let Ok(start) = usize::try_from(hash >> 32_u32) else {
+            unreachable!("the high half of 64 bits fits in a `usize`")
+        };
+        let tag = probe_set_tag(hash);
+        for probe in 0..self.tags.len() {
+            let bucket_index = start.wrapping_add(probe) & bucket_mask;
+            let tags = self.tags[bucket_index];
+            let same = find_tags_equal(tags, tag);
+            if let Some(found) = find_among(&self.entries[bucket_index], same, &matches) {
+                return Ok(found);
+            }
+            let empty = find_tags_equal(tags, 0);
+            if empty != 0 {
+                return Err(ProbeSetVacancy {
+                    hash,
+                    bucket_index: u32_from_usize(bucket_index),
+                    slot: empty.trailing_zeros(),
+                });
+            }
+        }
+        unreachable!("at most half of the slots are taken, so a probe ends on an empty slot")
+    }
+
+    /// Stores `entry` in the empty slot that [`find`](Self::find) returned for its hash.
+    fn insert(&mut self, vacancy: ProbeSetVacancy, entry: Entry) {
+        let slot_count = self.tags.len() * PROBE_SET_BUCKET_SLOT_COUNT;
+        assert!(usize_from_u32(self.entry_count) * 2 < slot_count, "the set has room");
+        let (bucket_index, slot) =
+            (usize_from_u32(vacancy.bucket_index), usize_from_u32(vacancy.slot));
+        assert!(bucket_index < self.tags.len(), "the vacancy comes from this set");
+        assert!(slot < PROBE_SET_BUCKET_SLOT_COUNT, "a bucket has four slots");
+        let tag = &mut self.tags[bucket_index][slot];
+        assert!(*tag == 0, "a new entry takes an empty slot");
+        *tag = probe_set_tag(vacancy.hash);
+        let stored = &mut self.entries[bucket_index][slot];
+        assert!(stored.is_none(), "an empty slot holds no entry");
+        *stored = Some(entry);
+        self.entry_count += 1;
+        assert!(usize_from_u32(self.entry_count) * 2 <= slot_count, "half the slots stay empty");
+    }
+}
+
+/// Returns the first entry that `matches` accepts among the slots of a bucket whose bit is set
+/// in `same`.
+#[inline]
+fn find_among<Entry, Matches>(
+    entries: &[Option<Entry>; PROBE_SET_BUCKET_SLOT_COUNT],
+    same: u32,
+    matches: &Matches,
+) -> Option<Entry>
+where
+    Entry: Copy,
+    Matches: Fn(&Entry) -> bool,
+{
+    assert!(same < 1 << PROBE_SET_BUCKET_SLOT_COUNT, "one bit per slot of the bucket");
+    let mut left = same;
+    // Bounded: every round clears one of the four bits.
+    for _ in 0..PROBE_SET_BUCKET_SLOT_COUNT {
+        if left == 0 {
+            return None;
+        }
+        let found = entries[usize_from_u32(left.trailing_zeros())].filter(matches);
+        if found.is_some() {
+            return found;
+        }
+        left &= left - 1;
+    }
+    assert_eq!(left, 0, "four rounds clear four bits");
+    None
+}
+
+/// Returns the tag of a hash: its low half, never zero.
+#[inline]
+fn probe_set_tag(hash: u64) -> u32 {
+    let Ok(low) = u32::try_from(hash & u64::from(u32::MAX)) else {
+        unreachable!("the low half of 64 bits is 32 bits")
+    };
+    let tag = low | 1;
+    assert!(tag != 0, "zero marks an empty slot");
+    tag
+}
+
+/// Returns one bit per slot of a bucket whose tag is `tag`, the first slot in the lowest bit.
+#[inline]
+fn find_tags_equal(tags: ProbeSetTags, tag: u32) -> u32 {
+    let equal = u32::from(tags[0] == tag) |
+        (u32::from(tags[1] == tag) << 1_u32) |
+        (u32::from(tags[2] == tag) << 2_u32) |
+        (u32::from(tags[3] == tag) << 3_u32);
+    assert!(equal < 1 << PROBE_SET_BUCKET_SLOT_COUNT, "one bit per slot of the bucket");
+    equal
+}
+
+/// Returns the hash of `value` for a [`ProbeSet`]: the high half picks the bucket, the low
+/// half is the tag. The hasher leaves its best bits lowest, hence the rotation.
+#[inline]
+fn probe_set_hash<Value>(value: &Value) -> u64
+where
+    Value: Hash + ?Sized,
+{
+    FxBuildHasher.hash_one(value).rotate_left(32)
 }
 
 /// Multiplies two 64-bit factors into 128 bits and folds the two halves together, so that every
@@ -670,7 +848,7 @@ pub struct SliceInterner<'arena, Value> {
     /// The arena that holds every interned list.
     arena: &'arena Bump,
     /// The interned non-empty lists.
-    set: FxHashSet<&'arena [Value]>,
+    set: ProbeSet<&'arena [Value]>,
     /// The number of distinct non-empty lists the interner may hold.
     capacity: u32,
 }
@@ -688,9 +866,9 @@ where
     #[must_use = "an interner that is never used wastes its allocation"]
     pub fn with_capacity(arena: &'arena Bump, capacity: u32) -> Self {
         assert!(capacity > 0, "an interner needs a capacity of at least one list");
-        let set = FxHashSet::with_capacity_and_hasher(usize_from_u32(capacity), FxBuildHasher);
-        assert!(set.capacity() >= usize_from_u32(capacity), "the allocation covers the capacity");
-        assert!(set.is_empty(), "a new interner holds nothing");
+        assert!(capacity <= 1 << 30_u32, "the slots of the table are counted in `u32`");
+        let set = ProbeSet::with_capacity(capacity);
+        assert!(set.len() == 0, "a new interner holds nothing");
         Self { arena, set, capacity }
     }
 
@@ -699,33 +877,43 @@ where
     /// # Panics
     ///
     /// Panics if `items` is new and the interner already holds `capacity` lists.
+    #[inline]
     #[track_caller]
     pub fn intern(&mut self, items: &[Value]) -> Interned<'arena, [Value]> {
         if items.is_empty() {
             // Every empty list is the same static slice: no allocation, and never stored.
-            assert!(!self.set.contains(items), "the empty list is never stored");
             return Interned::new_unchecked(&[]);
         }
-        if let Some(&existing) = self.set.get(items) {
+        assert!(self.set.len() <= self.capacity, "the interner stays within its capacity");
+        let hash = probe_set_hash(items);
+        match self.set.find(hash, |stored| *stored == items) {
             // The lookup has already compared the lists: comparing them again would double the
             // cost of a hit and check nothing new.
-            return Interned::new_unchecked(existing);
+            Ok(existing) => Interned::new_unchecked(existing),
+            Err(vacancy) => self.intern_missing(items, vacancy),
         }
+    }
+
+    /// Stores a list that the set does not hold yet, in the empty slot its lookup ended on.
+    ///
+    /// Apart from [`intern`](Self::intern), so that a hit, the common case, stays a short
+    /// function that is inlined into the caller's loop.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn intern_missing(
+        &mut self,
+        items: &[Value],
+        vacancy: ProbeSetVacancy,
+    ) -> Interned<'arena, [Value]> {
+        assert!(!items.is_empty(), "the empty list is never stored");
         assert!(self.len() < self.capacity, "the slice interner is full");
-        let allocated_bytes_before = self.arena.allocated_bytes();
+        // A fixed arena refuses what does not fit, so it cannot have grown here.
         let stored: &'arena [Value] = self.arena.allocate_exact(items.iter().copied());
-        if self.arena.allocation_limit().is_some() {
-            assert_eq!(
-                self.arena.allocated_bytes(),
-                allocated_bytes_before,
-                "the arena never grows"
-            );
-        }
         assert!(stored == items, "the arena copy equals the input");
-        let allocation_before = self.set.capacity();
-        let inserted = self.set.insert(stored);
-        assert!(inserted, "a slice missing from the set is inserted");
-        assert_eq!(self.set.capacity(), allocation_before, "the table never reallocates");
+        self.set.insert(vacancy, stored);
+        assert!(!self.is_empty(), "the interner holds what it just stored");
+        assert!(self.len() <= self.capacity, "the interner stays within its capacity");
         Interned::new_unchecked(stored)
     }
 
@@ -755,7 +943,7 @@ where
     /// Panics if the interner holds more lists than its capacity, a broken invariant.
     #[must_use = "reading the length has no side effect"]
     pub fn len(&self) -> u32 {
-        let list_count = u32_from_usize(self.set.len());
+        let list_count = self.set.len();
         assert!(list_count <= self.capacity, "the interner stays within its capacity");
         list_count
     }
@@ -767,7 +955,7 @@ where
     /// Panics if the length disagrees with the table, a broken invariant.
     #[must_use = "reading the length has no side effect"]
     pub fn is_empty(&self) -> bool {
-        let empty = self.set.is_empty();
+        let empty = self.set.len() == 0;
         if empty {
             assert_eq!(self.len(), 0, "an empty interner holds no list");
         } else {
@@ -845,7 +1033,7 @@ pub struct FlaggedInterner<'arena, Value, Flags> {
     /// The arena that holds every interned value.
     arena: &'arena Bump,
     /// The interned values with their flags.
-    set: FxHashSet<&'arena WithFlags<Value, Flags>>,
+    set: ProbeSet<&'arena WithFlags<Value, Flags>>,
     /// The number of distinct values the interner may hold.
     capacity: u32,
 }
@@ -863,9 +1051,9 @@ where
     #[must_use = "an interner that is never used wastes its allocation"]
     pub fn with_capacity(arena: &'arena Bump, capacity: u32) -> Self {
         assert!(capacity > 0, "an interner needs a capacity of at least one value");
-        let set = FxHashSet::with_capacity_and_hasher(usize_from_u32(capacity), FxBuildHasher);
-        assert!(set.capacity() >= usize_from_u32(capacity), "the allocation covers the capacity");
-        assert!(set.is_empty(), "a new interner holds nothing");
+        assert!(capacity <= 1 << 30_u32, "the slots of the table are counted in `u32`");
+        let set = ProbeSet::with_capacity(capacity);
+        assert!(set.len() == 0, "a new interner holds nothing");
         Self { arena, set, capacity }
     }
 
@@ -875,6 +1063,7 @@ where
     /// # Panics
     ///
     /// Panics if `value` is new and the interner already holds `capacity` values.
+    #[inline]
     #[track_caller]
     pub fn intern<Compute>(
         &mut self,
@@ -890,26 +1079,36 @@ where
                 "arena values must not need `Drop`"
             );
         };
-        if let Some(&existing) = self.set.get(&value) {
-            // The lookup has already compared the values: comparing them again would check nothing.
-            return Interned::new_unchecked(existing);
+        let hash = probe_set_hash(&value);
+        match self.set.find(hash, |stored| stored.value == value) {
+            // The lookup has already compared the values: comparing them again would check
+            // nothing.
+            Ok(existing) => Interned::new_unchecked(existing),
+            Err(vacancy) => {
+                let flags = compute_flags(&value);
+                self.intern_missing(WithFlags { value, flags }, vacancy)
+            }
         }
+    }
+
+    /// Stores a value that the set does not hold yet, in the empty slot its lookup ended on.
+    ///
+    /// Apart from [`intern`](Self::intern), so that a hit, the common case, stays a short
+    /// function that is inlined into the caller's loop.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn intern_missing(
+        &mut self,
+        value: WithFlags<Value, Flags>,
+        vacancy: ProbeSetVacancy,
+    ) -> Interned<'arena, WithFlags<Value, Flags>> {
         assert!(self.len() < self.capacity, "the flagged interner is full");
-        let flags = compute_flags(&value);
-        let allocated_bytes_before = self.arena.allocated_bytes();
-        let stored: &'arena WithFlags<Value, Flags> =
-            &self.arena.allocate_one(WithFlags { value, flags })[0];
-        if self.arena.allocation_limit().is_some() {
-            assert_eq!(
-                self.arena.allocated_bytes(),
-                allocated_bytes_before,
-                "the arena never grows"
-            );
-        }
-        let allocation_before = self.set.capacity();
-        let inserted = self.set.insert(stored);
-        assert!(inserted, "a value missing from the set is inserted");
-        assert_eq!(self.set.capacity(), allocation_before, "the table never reallocates");
+        // A fixed arena refuses what does not fit, so it cannot have grown here.
+        let stored: &'arena WithFlags<Value, Flags> = &self.arena.allocate_one(value)[0];
+        self.set.insert(vacancy, stored);
+        assert!(!self.is_empty(), "the interner holds what it just stored");
+        assert!(self.len() <= self.capacity, "the interner stays within its capacity");
         Interned::new_unchecked(stored)
     }
 
@@ -920,7 +1119,7 @@ where
     /// Panics if the interner holds more values than its capacity, a broken invariant.
     #[must_use = "reading the length has no side effect"]
     pub fn len(&self) -> u32 {
-        let value_count = u32_from_usize(self.set.len());
+        let value_count = self.set.len();
         assert!(value_count <= self.capacity, "the interner stays within its capacity");
         value_count
     }
@@ -932,7 +1131,7 @@ where
     /// Panics if the length disagrees with the table, a broken invariant.
     #[must_use = "reading the length has no side effect"]
     pub fn is_empty(&self) -> bool {
-        let empty = self.set.is_empty();
+        let empty = self.set.len() == 0;
         if empty {
             assert_eq!(self.len(), 0, "an empty interner holds no value");
         } else {
