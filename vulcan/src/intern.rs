@@ -413,23 +413,35 @@ fn interner_key_short(bytes: &[u8]) -> (u64, u64) {
 
 /// Returns a digest of every byte of a string too long for its key to hold: the tail of the key.
 ///
-/// Out of line: identifiers are short, and this loop would only grow the code of every caller.
-#[inline(never)]
+/// Sixteen bytes per multiplication, one half in each factor, so a string of 33 bytes costs
+/// three multiplications in a row and not five. Inlined into the one function that calls it,
+/// which is itself out of line: identifiers are short.
+#[inline]
 fn interner_key_digest(bytes: &[u8]) -> u64 {
     assert!(bytes.len() > INTERNER_KEY_INLINE_SIZE_BYTES_MAX, "a short string is its own key");
-    let (chunks, _rest) = bytes.as_chunks::<8>();
+    let (chunks, _rest) = bytes.as_chunks::<16>();
     let mut digest = INTERNER_SEED_TAIL;
     for &chunk in chunks {
-        digest = interner_fold(Factors {
-            left: digest ^ u64::from_le_bytes(chunk),
-            right: INTERNER_SEED_HEAD,
-        });
+        digest = interner_key_digest_fold(digest, chunk);
     }
-    // The last 8 bytes cover the rest, which is shorter than a chunk, and overlap the last chunk.
-    let Some(&last) = bytes.last_chunk::<8>() else {
-        unreachable!("a string of more than 16 bytes has eight last bytes")
+    // The last 16 bytes cover the rest, which is shorter than a chunk, and overlap the last
+    // chunk.
+    let Some(&last) = bytes.last_chunk::<16>() else {
+        unreachable!("a string of more than 16 bytes has sixteen last bytes")
     };
-    interner_fold(Factors { left: digest ^ u64::from_le_bytes(last), right: INTERNER_SEED_HEAD })
+    interner_key_digest_fold(digest, last)
+}
+
+/// Folds 16 bytes into a digest: the first 8 with the digest in one factor, the last 8 in the
+/// other.
+#[inline]
+fn interner_key_digest_fold(digest: u64, chunk: [u8; 16]) -> u64 {
+    let (halves, _rest) = chunk.as_chunks::<8>();
+    let &[low, high] = halves else { unreachable!("sixteen bytes are two halves of eight") };
+    interner_fold(Factors {
+        left: digest ^ u64::from_le_bytes(low),
+        right: INTERNER_SEED_HEAD ^ u64::from_le_bytes(high),
+    })
 }
 
 /// The two factors of a folded multiplication.
@@ -1155,6 +1167,30 @@ mod tests {
         assert!(interner.get("/usr/include/third/vulcan/layout.h").is_none(), "a long miss");
         assert_eq!(interner.resolve(second), "/usr/include/other/vulcan/layout.h");
         assert_eq!(interner.len(), 2, "two distinct long strings");
+    }
+
+    /// Interns, for every length from 17 to 80 bytes, a string and each copy of it that differs
+    /// in one byte: every position of every length reaches the key or the comparison, so each
+    /// copy gets its own symbol, and interning it again finds that symbol.
+    #[test]
+    fn interner_tells_long_strings_apart_at_every_byte() {
+        let arena = Bump::with_fixed_capacity(512 * 1024);
+        let mut interner = Interner::with_capacity(&arena, 4096);
+        let mut symbol_count = 0;
+        for length in 17..=80_usize {
+            let base = "a".repeat(length);
+            let base_symbol = interner.intern(&base);
+            symbol_count += 1;
+            for position in 0..length {
+                let changed =
+                    format!("{}b{}", "a".repeat(position), "a".repeat(length - position - 1));
+                let symbol = interner.intern(&changed);
+                symbol_count += 1;
+                assert_ne!(symbol, base_symbol, "byte {position} of {length} tells them apart");
+                assert_eq!(interner.intern(&changed), symbol, "a long string is found again");
+            }
+        }
+        assert_eq!(interner.len(), symbol_count, "one symbol per distinct string");
     }
 
     /// Pre-fills an interner with a repeated string, which would shift every later symbol.
