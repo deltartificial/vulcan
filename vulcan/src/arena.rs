@@ -22,7 +22,8 @@
 use crate::convert::{u32_from_usize, usize_from_u32};
 pub use bumpalo::Bump;
 use core::{
-    iter, mem,
+    iter,
+    mem::{self, MaybeUninit},
     sync::atomic::{AtomicU32, Ordering},
 };
 use thread_local::ThreadLocal;
@@ -57,6 +58,15 @@ pub trait BumpExtension {
     /// Panics if the arena has a fixed capacity and too little room is left for the value.
     #[expect(clippy::mut_from_ref, reason = "arena allocation hands out disjoint borrows")]
     fn allocate_one<Value>(&self, value: Value) -> &mut [Value];
+
+    /// Reserves room for `capacity` values of one type and returns the pool that hands them
+    /// out one by one, an [`ArenaPool`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the arena has a fixed capacity and too little room is left for the values.
+    #[must_use = "a pool that is never used wastes its reservation"]
+    fn allocate_pool<Value>(&self, capacity: u32) -> ArenaPool<'_, Value>;
 }
 
 impl BumpExtension for Bump {
@@ -94,6 +104,91 @@ impl BumpExtension for Bump {
         assert_eq!(slice.len(), 1, "one value, one element");
         assert!(slice.as_ptr().is_aligned(), "the arena aligns the value");
         slice
+    }
+
+    fn allocate_pool<Value>(&self, capacity: u32) -> ArenaPool<'_, Value> {
+        const { assert!(!mem::needs_drop::<Value>(), "arena values must not need `Drop`") };
+        let value_count = usize_from_u32(capacity);
+        if self.allocation_limit().is_some() {
+            let size_bytes = size_of::<Value>() * value_count;
+            assert!(size_bytes <= self.chunk_capacity(), "the arena has room for the pool");
+        }
+        // Nothing is written: an uninitialized value has no bytes to set.
+        let free = self.alloc_slice_fill_with(value_count, |_| MaybeUninit::uninit());
+        assert_eq!(free.len(), value_count, "the pool holds the capacity asked for");
+        ArenaPool { free, capacity }
+    }
+}
+
+/// Room for a fixed number of values of one type, reserved in an arena and handed out one by
+/// one.
+///
+/// An arena keeps its position in memory, where every allocation reads and writes it: the next
+/// allocation waits for the previous one, about four cycles each. A pool reserves its room once
+/// and keeps its own position, which lives in a register while a loop allocates: an allocation
+/// is the write of the value, and nothing else. Use it when a phase allocates many nodes of one
+/// type and knows a bound on their number, such as the nodes of a tree built from a known number
+/// of tokens.
+///
+/// Values a pool never hands out stay reserved until the arena is reset.
+///
+/// ```
+/// use vulcan::arena::{Bump, BumpExtension as _};
+///
+/// let arena = Bump::with_fixed_capacity(1024);
+/// let mut pool = arena.allocate_pool::<[u32; 2]>(8);
+/// let first = pool.allocate([1, 2]);
+/// let second = pool.allocate([3, 4]);
+/// first[0] += second[1];
+/// assert_eq!(*first, [5, 2]);
+/// assert_eq!(pool.remaining(), 6);
+/// ```
+///
+/// Like the arena, a pool refuses types that need [`Drop`]:
+///
+/// ```compile_fail
+/// use vulcan::arena::{Bump, BumpExtension as _};
+///
+/// let arena = Bump::with_fixed_capacity(1024);
+/// let _pool = arena.allocate_pool::<String>(8);
+/// ```
+#[derive(Debug)]
+pub struct ArenaPool<'arena, Value> {
+    /// The room not handed out yet.
+    free: &'arena mut [MaybeUninit<Value>],
+    /// The number of values the pool was created for.
+    capacity: u32,
+}
+
+impl<'arena, Value> ArenaPool<'arena, Value> {
+    /// Moves `value` into the pool and returns the unique reference to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pool already handed out as many values as its capacity.
+    #[inline]
+    #[track_caller]
+    pub fn allocate(&mut self, value: Value) -> ArenaBox<'arena, Value> {
+        assert!(!self.free.is_empty(), "the arena pool is full: {} values", self.capacity);
+        assert!(self.free.len() <= usize_from_u32(self.capacity), "the pool never grows");
+        let (head, rest) = mem::take(&mut self.free).split_at_mut(1);
+        self.free = rest;
+        let slot = &mut head[0];
+        slot.write(value)
+    }
+
+    /// Returns how many more values the pool can hold.
+    #[inline]
+    #[must_use = "reading the remaining room has no side effect"]
+    pub const fn remaining(&self) -> u32 {
+        u32_from_usize(self.free.len())
+    }
+
+    /// Returns how many values the pool was created for.
+    #[inline]
+    #[must_use = "reading the capacity has no side effect"]
+    pub const fn capacity(&self) -> u32 {
+        self.capacity
     }
 }
 
@@ -383,6 +478,64 @@ mod tests {
         let arena = Bump::with_fixed_capacity(64);
         let _filled = arena.allocate_exact(iter::repeat_n(7_u8, arena.chunk_capacity()));
         let _overflow = arena.allocate_one(8_u8);
+    }
+
+    /// Fills a pool of exactly the arena's size, one value at a time: every value keeps what was
+    /// written while later ones are allocated, the references are disjoint, and the pool counts
+    /// down to zero.
+    #[test]
+    fn a_pool_hands_out_every_value_of_its_capacity() {
+        let arena = Bump::with_fixed_capacity(64);
+        let mut pool = arena.allocate_pool::<[u32; 4]>(4);
+        assert_eq!(pool.capacity(), 4);
+        let mut nodes = Vec::with_capacity(4);
+        for value in 0..4_u32 {
+            assert_eq!(pool.remaining(), 4 - value, "one value less each time");
+            nodes.push(pool.allocate([value; 4]));
+        }
+        assert_eq!(pool.remaining(), 0, "the pool is full");
+        for (value, node) in (0..4_u32).zip(&mut nodes) {
+            assert_eq!(**node, [value; 4], "the node keeps its value");
+            node[0] = value + 10;
+        }
+        assert_eq!(*nodes[3], [13, 3, 3, 3], "a node is written through its reference");
+        assert_eq!(*nodes[0], [10, 0, 0, 0], "and its neighbours are untouched");
+    }
+
+    /// Creates an empty pool and a pool of a type without size: the first holds nothing and
+    /// takes no room, the second hands out its values without taking any.
+    #[test]
+    fn a_pool_may_be_empty_or_hold_values_without_size() {
+        let arena = Bump::with_fixed_capacity(64);
+        let room_bytes = arena.chunk_capacity();
+        let empty = arena.allocate_pool::<u64>(0);
+        assert_eq!(empty.remaining(), 0, "nothing to hand out");
+        let mut units = arena.allocate_pool::<()>(2);
+        let _first: &mut () = units.allocate(());
+        assert_eq!(units.remaining(), 1);
+        assert_eq!(arena.chunk_capacity(), room_bytes, "neither pool took room");
+    }
+
+    /// Allocates one value more than the pool's capacity, which must crash even though the
+    /// arena has room left.
+    #[test]
+    #[should_panic(expected = "the arena pool is full: 2 values")]
+    fn a_pool_refuses_the_value_past_its_capacity() {
+        let arena = Bump::with_fixed_capacity(1024);
+        let mut pool = arena.allocate_pool::<u8>(2);
+        let _first = pool.allocate(1);
+        let _second = pool.allocate(2);
+        let _third = pool.allocate(3);
+    }
+
+    /// Reserves a pool one value larger than the arena, which must crash instead of growing the
+    /// arena.
+    #[test]
+    #[should_panic(expected = "the arena has room for the pool")]
+    fn a_fixed_arena_refuses_a_pool_past_its_chunk() {
+        let arena = Bump::with_fixed_capacity(64);
+        let value_count = u32_from_usize(arena.chunk_capacity() >> 3_u32) + 1;
+        let _pool = arena.allocate_pool::<u64>(value_count);
     }
 
     /// Asks for an arena of zero bytes, a configuration error.

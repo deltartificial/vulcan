@@ -135,7 +135,7 @@ them.
 | Module       | Building blocks                                                               |
 | ------------ | ----------------------------------------------------------------------------- |
 | `allocator`  | `mimalloc` / `jemalloc` backend, `StaticAllocator` sealed after start-up      |
-| `arena`      | Bump arenas (one per thread), `ArenaBox`, `SliceStack`, no `Drop` in arenas   |
+| `arena`      | Bump arenas per thread, `ArenaBox`, `ArenaPool`, `SliceStack`, no `Drop`      |
 | `index`      | `newtype_index!` (4-byte ids, `Option<Id>` still 4 bytes) and `IndexVec`      |
 | `intern`     | `Symbol` interner, `symbols!` consts, slice and flagged interners, `Interned` |
 | `layout`     | `static_assert_size!` budgets, 8-byte `Span` aligned to 4                     |
