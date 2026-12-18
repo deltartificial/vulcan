@@ -74,9 +74,14 @@ impl BumpExtension for Bump {
         assert!(size_bytes > 0, "an arena needs a capacity of at least one byte");
         let capacity_bytes = usize_from_u32(size_bytes);
         let arena = Self::with_capacity(capacity_bytes);
-        arena.set_allocation_limit(Some(capacity_bytes));
+        // The limit is what the first chunk holds, which may be more than the budget: `bumpalo`
+        // ignores a limit below what is already allocated, and would then grow the arena.
+        arena.set_allocation_limit(Some(arena.allocated_bytes()));
         assert!(arena.chunk_capacity() >= capacity_bytes, "the first chunk covers the budget");
-        assert!(arena.allocated_bytes() >= capacity_bytes, "no further chunk fits under the limit");
+        assert!(
+            arena.allocation_limit() == Some(arena.allocated_bytes()),
+            "no further chunk fits under the limit"
+        );
         arena
     }
 
@@ -89,11 +94,13 @@ impl BumpExtension for Bump {
         const { assert!(!mem::needs_drop::<Value>(), "arena values must not need `Drop`") };
         let items_exact = items.into_iter();
         let item_count = items_exact.len();
-        if self.allocation_limit().is_some() {
-            let size_bytes = size_of::<Value>() * item_count;
-            assert!(size_bytes <= self.chunk_capacity(), "the arena has room for the items");
-        }
-        let slice = self.alloc_slice_fill_iter(items_exact);
+        // The arena itself refuses what does not fit: one check of its position, where asking
+        // it for its limit and its room first would read its state three times per allocation.
+        let allocated = self.try_alloc_slice_fill_iter(items_exact);
+        assert!(allocated.is_ok(), "the arena has room for the items");
+        let Ok(slice) = allocated else {
+            unreachable!("checked above: the allocation succeeded");
+        };
         assert_eq!(slice.len(), item_count, "the iterator reported its exact length");
         slice
     }
@@ -278,7 +285,8 @@ impl ThreadArenas {
             Bump::with_fixed_capacity(self.capacity.arena_size_bytes)
         });
         let size_bytes = usize_from_u32(self.capacity.arena_size_bytes);
-        assert_eq!(arena.allocation_limit(), Some(size_bytes), "every arena has a fixed capacity");
+        let fixed = arena.allocation_limit().is_some_and(|limit_bytes| limit_bytes >= size_bytes);
+        assert!(fixed, "every arena has a fixed capacity that covers its budget");
         arena
     }
 
@@ -392,9 +400,11 @@ impl<Value> SliceStack<Value> {
     #[track_caller]
     pub fn push(&mut self, item: Value) {
         assert!(self.items.len() < usize_from_u32(self.capacity), "the slice stack is full");
-        let allocation_before = self.items.capacity();
+        // Checked before the push, not after: the compiler then knows that the push cannot
+        // grow the buffer, and drops the call that would, which keeps a caller's loop in
+        // registers.
+        assert!(self.items.len() < self.items.capacity(), "the stack never reallocates");
         self.items.push(item);
-        assert_eq!(self.items.capacity(), allocation_before, "the stack never reallocates");
     }
 
     /// Returns the items pushed since `mark`.
