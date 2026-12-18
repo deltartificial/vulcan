@@ -635,6 +635,24 @@ mod tests {
         }
     }
 
+    /// Puts up to seven lone first bytes of the needle in a row right before the needle, at
+    /// every offset of the first two words: each lone byte is rejected and the needle after
+    /// them is found, whichever byte of a word it starts at.
+    #[test]
+    fn skip_past_finds_the_needle_after_lone_first_bytes() {
+        for start in 0..16_usize {
+            for lone_count in 0..=7_usize {
+                let mut input = [b'.'; 96];
+                input[start..start + lone_count].fill(b'*');
+                input[start + lone_count] = b'*';
+                input[start + lone_count + 1] = b'/';
+                let mut cursor = Cursor::new(&input);
+                assert!(cursor.skip_past(b"*/"), "found after {lone_count} lone bytes at {start}");
+                assert_eq!(usize_from_u32(cursor.offset()), start + lone_count + 2, "past it");
+            }
+        }
+    }
+
     /// Puts the first byte of the needle, alone, before the needle itself, at every distance
     /// from 1 to 70 bytes: the lone byte must not end the search, near or far.
     #[test]
