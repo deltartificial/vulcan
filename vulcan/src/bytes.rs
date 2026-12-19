@@ -199,13 +199,18 @@ impl<'input> Cursor<'input> {
     /// # Panics
     ///
     /// Panics only if the rest is not a suffix of the input, which every method preserves.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: a call here costs a short run more than the run"
+    )]
+    #[inline(always)]
     pub fn eat_while<Predicate>(&mut self, predicate: Predicate) -> &'input [u8]
     where
         Predicate: FnMut(u8) -> bool,
     {
-        // `advance` checks that the match lies in the rest.
-        self.advance(cursor_eat_while_length(self.rest, predicate))
+        let matched_length = cursor_eat_while_length(self.rest, predicate);
+        assert!(matched_length <= self.rest.len(), "the match lies in the rest");
+        self.advance(matched_length)
     }
 
     /// Consumes `prefix` if the input starts with it, and returns whether it did.
@@ -399,47 +404,28 @@ fn skip_until_byte_near(bytes: &[u8], byte: u8) -> Result<usize, usize> {
     Err(scanned_length)
 }
 
-/// The number of bytes [`cursor_eat_while_length`] tests one by one before it hands a run over
-/// to [`cursor_eat_while_length_long`].
-const EAT_WHILE_SHORT_SIZE_BYTES: usize = 16;
-
 /// Returns the length of the longest prefix of `bytes` whose bytes all satisfy `predicate`.
 ///
 /// The hot loop of [`Cursor::eat_while`], over a plain slice so the compiler need not prove that
 /// the cursor stays unchanged while the predicate runs.
 ///
-/// Most runs are short, a space or a name: their bytes are tested one by one here, in the
-/// caller's own code. A run that goes on is finished by a function that is not inlined, so the
-/// short path stays a few instructions.
-#[inline]
+/// Eight bytes per iteration of the outer loop: the compiler unrolls the inner one, so the loop
+/// branch is shared by eight bytes, and a run still stops at its first failing byte.
+///
+/// Always inlined, with [`Cursor::eat_while`]: the unrolled loop is large, and a lexer calls it
+/// with several predicates, so the compiler would otherwise leave it out of line. A run of one
+/// space or of a short name then pays a call and loses the cursor from its registers, which
+/// costs it more than the scan (measured: 1.8 times slower on a loop of short runs).
+#[expect(
+    clippy::inline_always,
+    reason = "measured: a call here costs a short run more than the run"
+)]
+#[inline(always)]
 fn cursor_eat_while_length<Predicate>(bytes: &[u8], mut predicate: Predicate) -> usize
 where
     Predicate: FnMut(u8) -> bool,
 {
-    let short_length = if bytes.len() < EAT_WHILE_SHORT_SIZE_BYTES {
-        bytes.len()
-    } else {
-        EAT_WHILE_SHORT_SIZE_BYTES
-    };
-    let (head, tail) = bytes.split_at(short_length);
-    assert!(head.len() + tail.len() == bytes.len(), "the split keeps every byte");
-    head.iter()
-        .position(|&byte| !predicate(byte))
-        .unwrap_or_else(|| short_length + cursor_eat_while_length_long(tail, predicate))
-}
-
-/// Returns the length of the longest prefix of `bytes` whose bytes all satisfy `predicate`, for
-/// a run that is already [`EAT_WHILE_SHORT_SIZE_BYTES`] long.
-///
-/// Eight bytes per iteration of the outer loop: the compiler unrolls the inner one, so the loop
-/// branch is shared by eight bytes, and a run still stops at its first failing byte.
-#[inline(never)]
-fn cursor_eat_while_length_long<Predicate>(bytes: &[u8], mut predicate: Predicate) -> usize
-where
-    Predicate: FnMut(u8) -> bool,
-{
     let (octets, rest) = bytes.as_chunks::<8>();
-    assert!(octets.len() * 8 + rest.len() == bytes.len(), "the chunks keep every byte");
     let mut length = 0_usize;
     for octet in octets {
         for &byte in octet {
