@@ -154,6 +154,7 @@ impl<'arena> Interner<'arena> {
         let slots = vec![empty; usize_from_u32(slot_count)];
         let strings = Vec::with_capacity(usize_from_u32(capacity));
         assert!(slots.len() >= usize_from_u32(capacity) * 2, "at most half of the slots are taken");
+        assert!(slots.first().is_some_and(|slot| slot.symbol_count == 0), "new slots are empty");
         assert!(strings.capacity() >= usize_from_u32(capacity), "the list covers the capacity");
         Self { arena, slots, strings, capacity }
     }
@@ -419,16 +420,22 @@ fn interner_key_short(bytes: &[u8]) -> (u64, u64) {
 fn interner_key_digest(bytes: &[u8]) -> u64 {
     assert!(bytes.len() > INTERNER_KEY_INLINE_SIZE_BYTES_MAX, "a short string is its own key");
     let (chunks, _rest) = bytes.as_chunks::<16>();
-    let mut digest = INTERNER_SEED_TAIL;
+    assert!(!chunks.is_empty(), "a string of more than 16 bytes has a whole chunk");
+    // Each chunk is folded with its own seed and the results are combined, so no fold waits for
+    // the one before it: the processor runs the multiplications side by side. The seed turns
+    // with the position, so two chunks that trade places give another digest.
+    let mut seed = INTERNER_SEED_TAIL;
+    let mut digest = 0_u64;
     for &chunk in chunks {
-        digest = interner_key_digest_fold(digest, chunk);
+        digest ^= interner_key_digest_fold(seed, chunk);
+        seed = seed.rotate_left(23);
     }
     // The last 16 bytes cover the rest, which is shorter than a chunk, and overlap the last
     // chunk.
     let Some(&last) = bytes.last_chunk::<16>() else {
         unreachable!("a string of more than 16 bytes has sixteen last bytes")
     };
-    interner_key_digest_fold(digest, last)
+    digest ^ interner_key_digest_fold(seed, last)
 }
 
 /// Folds 16 bytes into a digest: the first 8 with the digest in one factor, the last 8 in the
