@@ -1,3 +1,5 @@
+![Vulcan, an engraving of a volcano erupting between two oak trees](docs/assets/banner.webp)
+
 # Vulcan
 
 Ultra-strict, performance-first Rust workspace template for financial and blockchain systems, and
