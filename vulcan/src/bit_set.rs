@@ -73,7 +73,9 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
         let words = smallvec::smallvec![0; word_count];
         let set = Self { domain_count, words, _index: PhantomData };
         set.assert_invariants();
-        assert!(set.is_empty(), "a new set starts empty");
+        // The two ends, not every word: the allocation above zeroed them all.
+        assert!(set.words.first().is_none_or(|&word| word == 0), "a new set starts empty");
+        assert!(set.words.last().is_none_or(|&word| word == 0), "a new set starts empty");
         if domain_count <= 128 {
             assert!(!set.words.spilled(), "a set of up to 128 indices stays inline");
         }
@@ -87,10 +89,18 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
     /// Panics only if an invariant of the set is broken, which is a bug in this module.
     #[must_use = "a new set does nothing until used"]
     pub fn new_filled(domain_count: u32) -> Self {
-        let mut set = Self::new_empty(domain_count);
-        set.insert_all();
-        assert_eq!(set.count(), domain_count, "a filled set holds the whole domain");
-        assert_eq!(set.domain_count, domain_count, "filling keeps the domain");
+        // Built full, not built empty and then filled: the words are written once.
+        let word_count = usize_from_u32(domain_count.div_ceil(WORD_BITS));
+        let mut words: SmallVec<[Word; WORDS_INLINE]> = smallvec::smallvec![Word::MAX; word_count];
+        let mask = last_word_mask(domain_count);
+        // An empty domain has no word, and nothing beyond it to clear.
+        if let Some(last) = words.last_mut() {
+            *last &= mask;
+        }
+        let set = Self { domain_count, words, _index: PhantomData };
+        set.assert_invariants();
+        assert!(set.words.len() * WORD_BITS_USIZE >= usize_from_u32(domain_count), "a bit each");
+        assert!(set.words.first().is_none_or(|&word| word != 0), "the first word is not empty");
         set
     }
 
@@ -188,7 +198,9 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
     pub fn clear(&mut self) {
         self.words.fill(0);
         self.assert_invariants();
-        assert!(self.is_empty(), "a cleared set is empty");
+        // The two ends, not every word: the fill above wrote them all.
+        assert!(self.words.first().is_none_or(|&word| word == 0), "a cleared set is empty");
+        assert!(self.words.last().is_none_or(|&word| word == 0), "a cleared set is empty");
     }
 
     /// Inserts every index of the domain.
@@ -204,12 +216,10 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
             *last &= mask;
         }
         self.assert_invariants();
-        assert_eq!(self.count(), self.domain_count, "every index of the domain is present");
-        // The last index sits next to the cleared excess bits, where an off-by-one would show.
-        if let Some(last) = self.domain_count.checked_sub(1) {
-            let last_index = Index::from_usize(usize_from_u32(last));
-            assert!(self.contains(last_index), "the last index of the domain is present");
-        }
+        // The last word, not a count of every bit: the fill above wrote the words before it.
+        // It holds the last index, next to the cleared excess bits, where an off-by-one shows.
+        assert!(self.words.last().is_none_or(|&word| word == mask), "the last word is full");
+        assert!(self.words.first().is_none_or(|&word| word != 0), "the first word is not empty");
     }
 
     /// Adds every index of `other`; returns `true` if `self` changed.

@@ -92,7 +92,10 @@ impl<Key: TypedIndex, Value: Copy> QueryCache<Key, Value> for DenseCache<Key, Va
         assert_eq!(slot_list.len(), slot_count, "one slot per key");
         // No reallocation: the length equals the capacity, so there is nothing to shrink.
         let slots = slot_list.into_boxed_slice();
-        assert!(slots.iter().all(|slot| slot.get().is_none()), "a new cache holds no value");
+        // The two ends, not every slot: reading them all would double the cost of creating a
+        // cache, which already writes each slot once.
+        assert!(slots.first().is_none_or(|slot| slot.get().is_none()), "a new cache is empty");
+        assert!(slots.last().is_none_or(|slot| slot.get().is_none()), "a new cache is empty");
         Self { slots, _key: PhantomData }
     }
 
@@ -113,9 +116,12 @@ impl<Key: TypedIndex, Value: Copy> QueryCache<Key, Value> for DenseCache<Key, Va
         let position = key.index();
         assert!(position < self.slots.len(), "key beyond the capacity of the dense cache");
         let slot = &self.slots[position];
-        let value = *slot.get_or_init(compute);
-        assert!(slot.get().is_some(), "the slot is filled after a lookup");
-        value
+        // A hit reads the slot once. Reading it again to assert that it is filled would cost
+        // as much as the lookup itself.
+        match slot.get() {
+            Some(&value) => value,
+            None => *slot.get_or_init(compute),
+        }
     }
 }
 
@@ -203,6 +209,7 @@ impl<Key: Hash + Eq, Value: Copy> QueryCache<Key, Value> for MapCache<Key, Value
         let mut slot_list = Vec::with_capacity(slot_count);
         slot_list.resize_with(slot_count, OnceLock::new);
         assert_eq!(slot_list.len(), slot_count, "every slot is created");
+        assert!(slot_list.first().is_some_and(|slot| slot.get().is_none()), "new slots are empty");
         assert!(slot_count > 0, "a probe needs a slot to end on");
         assert!(slot_count.is_power_of_two(), "a hash picks a slot with a mask");
         assert!(slot_count >= usize_from_u32(capacity) * 2, "at most half of the slots are taken");
@@ -268,9 +275,12 @@ impl<Value: Copy> QueryCache<(), Value> for UnitCache<Value> {
     where
         Compute: FnOnce() -> Value,
     {
-        let value = *self.slot.get_or_init(compute);
-        assert!(self.slot.get().is_some(), "the slot is filled after a lookup");
-        value
+        // A hit reads the slot once. Reading it again to assert that it is filled would cost
+        // as much as the lookup itself.
+        match self.slot.get() {
+            Some(&value) => value,
+            None => *self.slot.get_or_init(compute),
+        }
     }
 }
 

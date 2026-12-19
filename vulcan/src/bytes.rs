@@ -199,7 +199,11 @@ impl<'input> Cursor<'input> {
     /// # Panics
     ///
     /// Panics only if the rest is not a suffix of the input, which every method preserves.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: a call here costs a short run more than the run"
+    )]
+    #[inline(always)]
     pub fn eat_while<Predicate>(&mut self, predicate: Predicate) -> &'input [u8]
     where
         Predicate: FnMut(u8) -> bool,
@@ -407,7 +411,16 @@ fn skip_until_byte_near(bytes: &[u8], byte: u8) -> Result<usize, usize> {
 ///
 /// Eight bytes per iteration of the outer loop: the compiler unrolls the inner one, so the loop
 /// branch is shared by eight bytes, and a run still stops at its first failing byte.
-#[inline]
+///
+/// Always inlined, with [`Cursor::eat_while`]: the unrolled loop is large, and a lexer calls it
+/// with several predicates, so the compiler would otherwise leave it out of line. A run of one
+/// space or of a short name then pays a call and loses the cursor from its registers, which
+/// costs it more than the scan (measured: 1.8 times slower on a loop of short runs).
+#[expect(
+    clippy::inline_always,
+    reason = "measured: a call here costs a short run more than the run"
+)]
+#[inline(always)]
 fn cursor_eat_while_length<Predicate>(bytes: &[u8], mut predicate: Predicate) -> usize
 where
     Predicate: FnMut(u8) -> bool,

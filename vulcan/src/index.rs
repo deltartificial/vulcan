@@ -306,14 +306,13 @@ impl<Index: TypedIndex, Value> IndexVec<Index, Value> {
     #[must_use = "the element is the only result"]
     #[track_caller]
     pub fn get_mut(&mut self, index: Index) -> Option<&mut Value> {
+        let capacity = usize_from_u32(self.capacity);
+        let element = self.raw.get_mut(index.index());
         // Checked on a miss only: an element that exists lies within the capacity.
-        if index.index() >= self.raw.len() {
-            assert!(
-                index.index() < usize_from_u32(self.capacity),
-                "index beyond the capacity of the vector"
-            );
+        if element.is_none() {
+            assert!(index.index() < capacity, "index beyond the capacity of the vector");
         }
-        self.raw.get_mut(index.index())
+        element
     }
 
     /// Returns the elements as a plain slice.

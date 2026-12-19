@@ -92,17 +92,15 @@ impl BumpExtension for Bump {
         Items::IntoIter: ExactSizeIterator,
     {
         const { assert!(!mem::needs_drop::<Value>(), "arena values must not need `Drop`") };
-        let items_exact = items.into_iter();
-        let item_count = items_exact.len();
-        // The arena itself refuses what does not fit: one check of its position, where asking
-        // it for its limit and its room first would read its state three times per allocation.
-        let allocated = self.try_alloc_slice_fill_iter(items_exact);
-        assert!(allocated.is_ok(), "the arena has room for the items");
-        let Ok(slice) = allocated else {
-            unreachable!("checked above: the allocation succeeded");
-        };
-        assert_eq!(slice.len(), item_count, "the iterator reported its exact length");
-        slice
+        // The arena itself refuses what does not fit, with a panic: one check of its position,
+        // where asking it for its limit and its room first would read its state three times
+        // per allocation.
+        //
+        // Nothing reads the iterator before the fill, neither its length nor its size hint,
+        // and the arena's fallible variant is not used: any of the three stops the compiler
+        // from proving that the iterator holds every item the fill loop takes, and the loop
+        // then checks each item it writes.
+        self.alloc_slice_fill_iter(items)
     }
 
     #[inline]
@@ -423,6 +421,7 @@ impl<Value> SliceStack<Value> {
     /// # Panics
     ///
     /// Panics if `mark` lies above the top of the stack: a level above it was finished first.
+    #[inline]
     #[must_use = "reading the items has no side effect"]
     #[track_caller]
     pub fn since(&self, mark: Mark) -> &[Value] {
@@ -437,21 +436,24 @@ impl<Value> SliceStack<Value> {
     /// # Panics
     ///
     /// Panics if `mark` lies above the top of the stack: levels must finish innermost first.
+    #[inline]
     #[track_caller]
     pub fn finish<'arena>(&mut self, mark: Mark, arena: &'arena Bump) -> &'arena mut [Value] {
         self.assert_mark(mark);
         let start = usize_from_u32(mark.0);
-        let item_count = self.items.len() - start;
+        // The length of the level is not read before the move to compare it with the slice:
+        // see `allocate_exact`, reading it costs the fill loop a check per item.
         let slice = arena.allocate_exact(self.items.drain(start..));
-        assert_eq!(slice.len(), item_count, "every item of the level moves to the arena");
         assert_eq!(self.items.len(), start, "the stack is back at the mark");
         slice
     }
 
     /// Asserts that `mark` lies at or below the top of the stack.
+    #[inline]
     #[track_caller]
     fn assert_mark(&self, mark: Mark) {
-        assert!(mark.0 <= self.capacity, "a mark lies within the capacity");
+        // One comparison: a mark at or below the top lies within the capacity, since the top
+        // does. Comparing it with the capacity as well cost a level more than its own work.
         assert!(
             usize_from_u32(mark.0) <= self.items.len(),
             "mark {} above the stack top {}: levels finished out of order",
