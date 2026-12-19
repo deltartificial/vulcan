@@ -30,8 +30,7 @@ The rules are in [docs/CODING.md](docs/CODING.md), the building blocks in
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT)
-at your option.
+Licensed under [MITNC-1.0](LICENSE), `LicenseRef-MITNC-1.0`.
 
 [TigerStyle]: https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md
 [TigerBeetle]: https://github.com/tigerbeetle/tigerbeetle
