@@ -198,10 +198,14 @@ impl<'arena> Interner<'arena> {
         // The common case, a known string of at most 16 bytes, is a leaf: it calls nothing and
         // keeps its key in registers, so it is inlined into the caller's loop. Handing the key or
         // the empty slot to the rare path, to save it a second probe, made a hit a third slower.
+        let key = interner_key(string.as_bytes());
         let found = if string.len() <= INTERNER_KEY_INLINE_SIZE_BYTES_MAX {
-            interner_probe_inline(&self.slots, &interner_key(string.as_bytes()))
+            interner_probe_inline(&self.slots, &key)
         } else {
-            None
+            match interner_probe(&self.slots, &self.strings, &key, string) {
+                InternerProbe::Found(symbol) => Some(symbol),
+                InternerProbe::Vacant(_) => None,
+            }
         };
         match found {
             Some(symbol) => {
@@ -238,22 +242,19 @@ impl<'arena> Interner<'arena> {
     #[track_caller]
     fn intern_rare_missing(&mut self, string: &str, key: &InternerKey, slot_index: u32) -> Symbol {
         assert!(self.len() < self.capacity, "the interner is full");
-        let allocated_bytes_before = self.arena.allocated_bytes();
-        let fixed = self.arena.allocation_limit().is_some();
-        if fixed {
-            assert!(string.len() <= self.arena.chunk_capacity(), "the arena has room for it");
-        }
-        let stored: &'arena str = self.arena.alloc_str(string);
-        assert_eq!(stored, string, "the arena copy equals the input");
-        if fixed {
-            assert_eq!(
-                self.arena.allocated_bytes(),
-                allocated_bytes_before,
-                "the arena never grows"
-            );
-        }
+        // A fixed arena refuses what does not fit: one check, where asking it for its size
+        // before and after would walk its chunks twice for every new string.
+        let allocated = self.arena.try_alloc_str(string);
+        assert!(allocated.is_ok(), "the arena has room for it");
+        let Ok(copy) = allocated else {
+            unreachable!("checked above: the allocation succeeded");
+        };
+        let stored: &'arena str = copy;
+        assert_eq!(stored.len(), string.len(), "the arena copy has every byte of the input");
         let symbol = Symbol::from_u32(u32_from_usize(self.strings.len()));
-        let strings_capacity_before = self.strings.capacity();
+        // Checked before the push, so that the compiler sees the list has room and leaves the
+        // call that would grow it out.
+        assert!(self.strings.len() < self.strings.capacity(), "the list never reallocates");
         self.strings.push(stored);
         let slot = &mut self.slots[usize_from_u32(slot_index)];
         assert_eq!(slot.symbol_count, 0, "a new string takes an empty slot");
@@ -263,7 +264,6 @@ impl<'arena> Interner<'arena> {
             length: key.length,
             symbol_count: symbol.as_u32() + 1,
         };
-        assert_eq!(self.strings.capacity(), strings_capacity_before, "the list never reallocates");
         assert!(self.strings.len() * 2 <= self.slots.len(), "at most half of the slots are taken");
         symbol
     }
@@ -667,10 +667,40 @@ fn interner_probe_inline(slots: &[InternerSlot], key: &InternerKey) -> Option<Sy
     unreachable!("at most half of the slots are taken, so a probe ends on an empty slot")
 }
 
+/// Two strings of one length to compare: the one a slot stores and the one looked up.
+#[derive(Debug, Clone, Copy)]
+struct InternerPair<'strings> {
+    /// The bytes of the string of the slot.
+    stored: &'strings [u8],
+    /// The bytes of the string looked up.
+    given: &'strings [u8],
+}
+
+/// Returns whether two strings of one length, longer than 16 bytes, hold the same bytes: 16 at
+/// a time, and the last 16 once more, with no call.
+#[inline]
+fn interner_probe_equal(pair: &InternerPair<'_>) -> bool {
+    assert_eq!(pair.stored.len(), pair.given.len(), "equal keys hold equal lengths");
+    assert!(pair.given.len() > INTERNER_KEY_INLINE_SIZE_BYTES_MAX, "a short string is its key");
+    let (stored_chunks, _) = pair.stored.as_chunks::<16>();
+    let (given_chunks, _) = pair.given.as_chunks::<16>();
+    let (Some(stored_last), Some(given_last)) =
+        (pair.stored.last_chunk::<16>(), pair.given.last_chunk::<16>())
+    else {
+        unreachable!("a string longer than 16 bytes has 16 last bytes")
+    };
+    let mut difference = u128::from_le_bytes(*stored_last) ^ u128::from_le_bytes(*given_last);
+    for (stored_chunk, given_chunk) in stored_chunks.iter().zip(given_chunks) {
+        difference |= u128::from_le_bytes(*stored_chunk) ^ u128::from_le_bytes(*given_chunk);
+    }
+    difference == 0
+}
+
 /// Looks `key` up in `slots`: returns its symbol, or the empty slot where the probe ended.
 ///
 /// The general probe, for a string of any length: a long string whose key matches a slot is
 /// compared with the string of that slot.
+#[inline]
 fn interner_probe(
     slots: &[InternerSlot],
     strings: &[&str],
@@ -678,6 +708,7 @@ fn interner_probe(
     string: &str,
 ) -> InternerProbe {
     assert!(slots.len().is_power_of_two(), "the slot count is a power of two");
+    assert!(strings.len() * 2 <= slots.len(), "at most half of the slots are taken");
     let slot_mask = slots.len() - 1;
     let start = interner_slot_start(key);
     for probe in 0..slots.len() {
@@ -689,7 +720,8 @@ fn interner_probe(
         if interner_slot_matches(slot, key) {
             let symbol = Symbol::from_u32(slot.symbol_count - 1);
             // Two long strings with one key differ only if their digests collide: compare them.
-            if strings[usize_from_u32(symbol.as_u32())] == string {
+            let stored = strings[usize_from_u32(symbol.as_u32())].as_bytes();
+            if interner_probe_equal(&InternerPair { stored, given: string.as_bytes() }) {
                 return InternerProbe::Found(symbol);
             }
         }
