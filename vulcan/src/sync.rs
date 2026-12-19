@@ -836,6 +836,7 @@ where
         assert!(capacity > 0, "a sharded map needs a capacity of at least one");
         assert!(capacity <= SHARD_MAP_CAPACITY_MAX, "the capacity rounds up within `u32`");
         let shard_capacity = capacity.div_ceil(SHARD_COUNT);
+        assert!(shard_capacity > 0, "every shard holds at least one entry");
         let capacity_shard = usize_from_u32(shard_capacity);
         let shards: Box<Shards<Key, Value>> = Box::new(array::from_fn(|_| {
             FxHashMap::with_capacity_and_hasher(capacity_shard, FxBuildHasher)

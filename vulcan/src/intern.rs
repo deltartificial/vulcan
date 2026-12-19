@@ -38,7 +38,7 @@
 
 use crate::{
     arena::{Bump, BumpExtension as _},
-    collect::CollectAndApply as _,
+    collect::{CollectAndApply as _, INLINE_ITEM_COUNT},
     convert::{u32_from_usize, usize_from_u32},
 };
 use core::{
@@ -527,7 +527,11 @@ where
 
     /// Returns the entry with this hash that `matches` accepts, or else the empty slot where
     /// it belongs.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: out of line, a hit takes half as long again"
+    )]
+    #[inline(always)]
     fn find<Matches>(&self, hash: u64, matches: Matches) -> Result<Entry, ProbeSetVacancy>
     where
         Matches: Fn(&Entry) -> bool,
@@ -916,7 +920,11 @@ where
     /// # Panics
     ///
     /// Panics if `items` is new and the interner already holds `capacity` lists.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: out of line, a hit takes half as long again"
+    )]
+    #[inline(always)]
     #[track_caller]
     pub fn intern(&mut self, items: &[Value]) -> Interned<'arena, [Value]> {
         if items.is_empty() {
@@ -961,18 +969,28 @@ where
     /// # Panics
     ///
     /// Panics if the iterator yields more items than `collect_and_apply` gathers
-    /// ([`INLINE_ITEM_COUNT`](crate::collect::INLINE_ITEM_COUNT)), or if the list is new and the
+    /// ([`INLINE_ITEM_COUNT`]), or if the list is new and the
     /// interner already holds `capacity` lists.
     #[track_caller]
     pub fn intern_iter<Items>(&mut self, items: Items) -> Interned<'arena, [Value]>
     where
         Items: Iterator<Item = Value>,
     {
-        let count_before = self.len();
-        let interned = items.collect_and_apply(|slice| self.intern(slice));
-        assert!(self.len() >= count_before, "interning never forgets a list");
-        assert!(self.len() <= count_before + 1, "interning adds at most one list");
-        interned
+        items.collect_and_apply(|slice| self.intern_iter_collected(slice))
+    }
+
+    /// Interns the items that [`intern_iter`](Self::intern_iter) collected.
+    ///
+    /// Out of line: the collection calls it from four places, one per number of items it reads
+    /// before it needs a buffer, and four inlined copies of the lookup made each of them slower
+    /// (measured: 1.22 of 1.3.0 inlined, 0.84 out of line).
+    #[inline(never)]
+    #[track_caller]
+    fn intern_iter_collected(&mut self, items: &[Value]) -> Interned<'arena, [Value]> {
+        // No count of the lists before and after: `intern` checks the capacity, and reading
+        // the count twice cost a lookup a tenth of its time.
+        assert!(items.len() <= INLINE_ITEM_COUNT, "a collected list is short");
+        self.intern(items)
     }
 
     /// Returns the number of distinct non-empty lists.

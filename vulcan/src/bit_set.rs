@@ -100,6 +100,7 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
         let set = Self { domain_count, words, _index: PhantomData };
         set.assert_invariants();
         assert!(set.words.len() * WORD_BITS_USIZE >= usize_from_u32(domain_count), "a bit each");
+        assert!(set.words.first().is_none_or(|&word| word != 0), "the first word is not empty");
         set
     }
 
