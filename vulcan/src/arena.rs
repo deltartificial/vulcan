@@ -22,8 +22,8 @@
 use crate::convert::{u32_from_usize, usize_from_u32};
 pub use bumpalo::Bump;
 use core::{
-    iter,
     mem::{self, MaybeUninit},
+    slice,
     sync::atomic::{AtomicU32, Ordering},
 };
 use thread_local::ThreadLocal;
@@ -107,7 +107,15 @@ impl BumpExtension for Bump {
 
     #[inline]
     fn allocate_one<Value>(&self, value: Value) -> &mut [Value] {
-        let slice = self.allocate_exact(iter::once(value));
+        const { assert!(!mem::needs_drop::<Value>(), "arena values must not need `Drop`") };
+        // One value needs no loop over an iterator: the arena places it directly, and refuses
+        // it if it does not fit.
+        let allocated = self.try_alloc(value);
+        assert!(allocated.is_ok(), "the arena has room for the items");
+        let Ok(stored) = allocated else {
+            unreachable!("checked above: the allocation succeeded");
+        };
+        let slice = slice::from_mut(stored);
         assert_eq!(slice.len(), 1, "one value, one element");
         assert!(slice.as_ptr().is_aligned(), "the arena aligns the value");
         slice
@@ -275,19 +283,22 @@ impl ThreadArenas {
     #[inline]
     #[must_use = "the arena is only useful to allocate in"]
     pub fn local(&self) -> &Bump {
-        let arena = self.arenas.get_or(|| {
+        self.arenas.get_or(|| {
             // Relaxed: the counter only bounds how many arenas exist, it publishes no memory.
             let arena_count_before = self.arena_count.fetch_add(1, Ordering::Relaxed);
             assert!(
                 arena_count_before < self.capacity.thread_count_max,
                 "more threads than the thread arenas were sized for"
             );
-            Bump::with_fixed_capacity(self.capacity.arena_size_bytes)
-        });
-        let size_bytes = usize_from_u32(self.capacity.arena_size_bytes);
-        let fixed = arena.allocation_limit().is_some_and(|limit_bytes| limit_bytes >= size_bytes);
-        assert!(fixed, "every arena has a fixed capacity that covers its budget");
-        arena
+            // Checked once, when the arena is created: `local` runs for every allocation.
+            let arena = Bump::with_fixed_capacity(self.capacity.arena_size_bytes);
+            let size_bytes = usize_from_u32(self.capacity.arena_size_bytes);
+            let fixed =
+                arena.allocation_limit().is_some_and(|limit_bytes| limit_bytes >= size_bytes);
+            assert!(fixed, "every arena has a fixed capacity that covers its budget");
+            assert!(arena.chunk_capacity() >= size_bytes, "the first chunk covers the budget");
+            arena
+        })
     }
 
     /// Returns the total bytes reserved by all arenas, including unused capacity.
@@ -453,6 +464,7 @@ impl<Value> SliceStack<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::iter;
     use std::{panic, sync::Barrier, thread};
 
     /// Builds an arena of 1 KiB and allocates through every helper: the slices hold the moved

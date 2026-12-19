@@ -261,13 +261,13 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
         let domain_count = self.domain_count;
         (0_u32..).zip(self.words.iter()).flat_map(move |(word_index, &word)| {
             // Wrapping, so that no check sits between the bits of a word. Neither wraps: the
-            // assertion below bounds the result by the domain.
+            // assertion below bounds the highest index of the word by the domain.
             let base = word_index.wrapping_mul(WORD_BITS);
-            BitIndices(word).map(move |bit| {
-                let value = base.wrapping_add(bit);
-                assert!(value < domain_count, "a present index lies in the domain");
-                Index::from_usize(usize_from_u32(value))
-            })
+            let highest = base.wrapping_add(WORD_BITS - 1).wrapping_sub(word.leading_zeros());
+            if word != 0 {
+                assert!(highest < domain_count, "a present index lies in the domain");
+            }
+            BitIndices(word).map(move |bit| Index::from_usize(usize_from_u32(base | bit)))
         })
     }
 
@@ -381,7 +381,6 @@ impl Iterator for BitIndices {
         assert!(bit < WORD_BITS, "a non-zero word has a set bit");
         // Clears the lowest set bit.
         self.0 &= self.0 - 1;
-        assert!(self.0 & (1 << bit) == 0, "a yielded bit is cleared");
         Some(bit)
     }
 }

@@ -30,13 +30,13 @@
 //! assert_eq!(costs.get(id), Some(42));
 //! ```
 
-use crate::{
-    convert::{u32_from_usize, usize_from_u32},
-    index::TypedIndex,
+use crate::{convert::usize_from_u32, index::TypedIndex};
+use core::{
+    hash::{BuildHasher as _, Hash},
+    marker::PhantomData,
+    sync::atomic::{AtomicU32, Ordering},
 };
-use core::{hash::Hash, marker::PhantomData};
-use parking_lot::RwLock;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxBuildHasher;
 use std::sync::OnceLock;
 
 /// A thread-safe memoization cache from `Key` to `Value`.
@@ -119,63 +119,115 @@ impl<Key: TypedIndex, Value: Copy> QueryCache<Key, Value> for DenseCache<Key, Va
     }
 }
 
-/// A hash map behind a read-write lock, allocated for its capacity when it is created.
+/// A hash table without a lock, allocated for its capacity when it is created.
 ///
-/// Hits take the read lock only. On a concurrent miss `compute` may run on several threads; the
-/// first value stored wins, so `compute` must be deterministic.
+/// A hit reads one slot, or a few, and takes no lock. On a concurrent miss `compute` may run on
+/// several threads; the first value stored wins, so `compute` must be deterministic.
 #[derive(Debug)]
 pub struct MapCache<Key, Value> {
-    /// The cached values, allocated with room for `capacity` keys.
-    map: RwLock<FxHashMap<Key, Value>>,
-    /// The number of distinct keys the cache may hold, which it never exceeds.
+    /// The table, probed linearly from the slot the hash of a key picks. At most half of the
+    /// slots are taken, so a probe ends on an empty slot within a few steps.
+    slots: MapCacheSlots<Key, Value>,
+    /// The number of keys stored.
+    key_count: AtomicU32,
+    /// The number of keys the cache may hold.
     capacity: u32,
+}
+
+/// A slot of a [`MapCache`]: written once, by the thread that wins it, and read without a lock
+/// ever after.
+type MapCacheSlot<Key, Value> = OnceLock<(Key, Value)>;
+
+/// The table of a [`MapCache`].
+type MapCacheSlots<Key, Value> = Box<[MapCacheSlot<Key, Value>]>;
+
+impl<Key: Hash + Eq, Value: Copy> MapCache<Key, Value> {
+    /// Returns the value of `key`, or else the index of the empty slot where its probe ended.
+    #[inline]
+    fn find(&self, key: &Key) -> Result<Value, usize> {
+        assert!(!self.slots.is_empty(), "a cache has at least one slot");
+        let slot_mask = self.slots.len() - 1;
+        // The hasher leaves its best bits lowest.
+        let Ok(start) = usize::try_from(FxBuildHasher.hash_one(key) & u64::from(u32::MAX)) else {
+            unreachable!("the low half of 64 bits fits in a `usize`")
+        };
+        for probe in 0..self.slots.len() {
+            let slot_index = start.wrapping_add(probe) & slot_mask;
+            let Some((stored, value)) = self.slots[slot_index].get() else {
+                return Err(slot_index);
+            };
+            if stored == key {
+                return Ok(*value);
+            }
+        }
+        unreachable!("at most half of the slots are taken, so a probe ends on an empty slot")
+    }
+
+    /// Stores `value` for `key` in the first slot from `slot_start` on that is empty, unless
+    /// another thread stored the key meanwhile, and returns the value the cache holds.
+    ///
+    /// Apart from the lookup, so that a hit stays a short function that is inlined.
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn get_or_insert_with_missing(&self, slot_start: usize, key: Key, value: Value) -> Value {
+        assert!(self.slots.len().is_power_of_two(), "a hash picks a slot with a mask");
+        assert!(slot_start < self.slots.len(), "the probe ended on a slot of this cache");
+        let slot_mask = self.slots.len() - 1;
+        let mut entry = (key, value);
+        for probe in 0..self.slots.len() {
+            let slot = &self.slots[slot_start.wrapping_add(probe) & slot_mask];
+            let Err(refused) = slot.set(entry) else {
+                // Relaxed: the count only bounds how many keys exist, it publishes nothing.
+                let key_count_before = self.key_count.fetch_add(1, Ordering::Relaxed);
+                assert!(key_count_before < self.capacity, "the map cache is full");
+                return value;
+            };
+            // Another thread took the slot first. If it stored this key, its value wins.
+            let Some((stored, existing)) = slot.get() else {
+                unreachable!("a slot that refuses a value holds one")
+            };
+            if *stored == refused.0 {
+                return *existing;
+            }
+            entry = refused;
+        }
+        unreachable!("at most half of the slots are taken, so a probe ends on an empty slot")
+    }
 }
 
 impl<Key: Hash + Eq, Value: Copy> QueryCache<Key, Value> for MapCache<Key, Value> {
     fn with_capacity(capacity: u32) -> Self {
-        let map = FxHashMap::with_capacity_and_hasher(usize_from_u32(capacity), FxBuildHasher);
-        assert!(map.capacity() >= usize_from_u32(capacity), "the allocation covers the capacity");
-        assert!(map.is_empty(), "a new cache holds no value");
-        Self { map: RwLock::new(map), capacity }
+        assert!(capacity <= 1 << 30_u32, "the slots of the table are counted in `u32`");
+        let slot_count = usize_from_u32((capacity * 2).next_power_of_two());
+        let mut slot_list = Vec::with_capacity(slot_count);
+        slot_list.resize_with(slot_count, OnceLock::new);
+        assert_eq!(slot_list.len(), slot_count, "every slot is created");
+        assert!(slot_count > 0, "a probe needs a slot to end on");
+        assert!(slot_count.is_power_of_two(), "a hash picks a slot with a mask");
+        assert!(slot_count >= usize_from_u32(capacity) * 2, "at most half of the slots are taken");
+        // No reallocation: the length equals the capacity, so there is nothing to shrink.
+        Self { slots: slot_list.into_boxed_slice(), key_count: AtomicU32::new(0), capacity }
     }
 
     #[inline]
     fn get(&self, key: Key) -> Option<Value> {
-        let map = self.map.read();
-        assert!(u32_from_usize(map.len()) <= self.capacity, "the cache stays within capacity");
-        assert!(map.capacity() >= usize_from_u32(self.capacity), "the allocation is kept");
-        map.get(&key).copied()
+        self.find(&key).ok()
     }
 
+    #[inline]
     #[track_caller]
     fn get_or_insert_with<Compute>(&self, key: Key, compute: Compute) -> Value
     where
         Compute: FnOnce() -> Value,
     {
-        {
-            let map = self.map.read();
-            if let Some(&value) = map.get(&key) {
-                return value;
-            }
+        match self.find(&key) {
+            Ok(value) => value,
+            // Computed before the slot is taken, so a slow `compute` never blocks a reader:
+            // there is no lock at all, and two threads may both compute. The first to store
+            // wins.
+            Err(slot_start) => self.get_or_insert_with_missing(slot_start, key, compute()),
         }
-
-        // Computed outside the lock, so a slow `compute` never blocks readers.
-        let value = compute();
-
-        let mut map = self.map.write();
-        let allocation_before = map.capacity();
-        let stored = if let Some(&existing) = map.get(&key) {
-            // Another thread stored a value first, and the first value wins.
-            existing
-        } else {
-            assert!(u32_from_usize(map.len()) < self.capacity, "the map cache is full");
-            let previous = map.insert(key, value);
-            assert!(previous.is_none(), "the key was absent before the insert");
-            value
-        };
-        assert_eq!(map.capacity(), allocation_before, "an insert never reallocates");
-        assert!(u32_from_usize(map.len()) <= self.capacity, "the cache stays within capacity");
-        stored
     }
 }
 
@@ -248,6 +300,7 @@ impl<Referent: ?Sized + Hash + Eq> CacheKey for &'static Referent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     crate::newtype_index! {
         /// Test key.
@@ -306,6 +359,33 @@ mod tests {
         let map = MapCache::<u32, u32>::with_capacity(1);
         let _first = map.get_or_insert_with(1, || 1);
         let _second = map.get_or_insert_with(2, || 2);
+    }
+
+    /// Looks 256 keys up and offers `key * 4 + worker` for a missing one.
+    fn look_up_all(cache: &MapCache<u32, u32>, worker: u32) -> Vec<u32> {
+        (0..256_u32).map(|key| cache.get_or_insert_with(key * 7919, || key * 4 + worker)).collect()
+    }
+
+    /// Four threads look the same 256 keys up, each offering its own value for a missing key:
+    /// whichever thread stores a key first, every thread reads that one value for it, and the
+    /// cache holds each key once.
+    #[test]
+    fn map_cache_agrees_across_threads() {
+        let cache = MapCache::<u32, u32>::with_capacity(256);
+        let shared = &cache;
+        let seen: Vec<Vec<u32>> = thread::scope(|scope| {
+            let workers: Vec<_> =
+                (0..4_u32).map(|worker| scope.spawn(move || look_up_all(shared, worker))).collect();
+            workers.into_iter().filter_map(|worker| worker.join().ok()).collect()
+        });
+        assert_eq!(seen.len(), 4, "no thread panicked");
+        for (key, first) in (0..256_u32).zip(&seen[0]) {
+            assert_eq!(first >> 2_u32, key, "the value was offered for this key");
+            assert!(seen.iter().all(|values| values[usize_from_u32(key)] == *first));
+            assert_eq!(cache.get(key * 7919), Some(*first), "the stored value is the one read");
+        }
+        assert_eq!(cache.key_count.load(Ordering::Relaxed), 256, "each key is stored once");
+        assert_eq!(cache.get(1), None, "a key never offered is absent");
     }
 
     /// Fills the single slot of a unit cache and checks that it is computed once.

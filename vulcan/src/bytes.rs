@@ -236,9 +236,15 @@ impl<'input> Cursor<'input> {
     /// Panics only if the rest is not a suffix of the input, which every method preserves.
     #[inline]
     pub fn skip_until_byte(&mut self, byte: u8) -> &'input [u8] {
-        let skipped_length = match memchr::memchr(byte, self.rest) {
-            Some(index) => index,
-            None => self.rest.len(),
+        // A stop byte is most often a few dozen bytes away: a line end, a quote. The words
+        // scanned first cost less than the call to the SIMD search, which takes over after.
+        let near = skip_until_byte_near(self.rest, byte);
+        let skipped_length = match near {
+            Ok(index) => index,
+            Err(scanned_length) => match memchr::memchr(byte, &self.rest[scanned_length..]) {
+                Some(index) => scanned_length + index,
+                None => self.rest.len(),
+            },
         };
         let skipped = self.advance(skipped_length);
         if let Some(&last) = skipped.last() {
@@ -254,8 +260,9 @@ impl<'input> Cursor<'input> {
     ///
     /// Returns `false`, consuming the rest of the input, if `needle` never occurs.
     ///
-    /// Builds a new searcher on every call; in a loop, prefer a [`StaticFinder`] passed to
-    /// the method [`skip_past_finder`](Self::skip_past_finder).
+    /// Builds a new searcher on every call that does not find `needle` in the next 64 bytes.
+    /// In a loop over longer distances, prefer a [`StaticFinder`], built once, passed to the
+    /// method [`skip_past_finder`](Self::skip_past_finder).
     ///
     /// # Panics
     ///
@@ -263,6 +270,13 @@ impl<'input> Cursor<'input> {
     #[inline]
     #[track_caller]
     pub fn skip_past(&mut self, needle: &[u8]) -> bool {
+        assert!(!needle.is_empty(), "an empty needle matches everywhere");
+        // A delimiter is usually near: the next bytes are looked at before a searcher is even
+        // built, which costs more than a short comment takes to scan.
+        if let Some(near) = cursor_skip_past_finder_near(&Search { haystack: self.rest, needle }) {
+            let _skipped = self.advance(near + needle.len());
+            return true;
+        }
         self.skip_past_finder(&build_finder(needle))
     }
 
@@ -341,9 +355,8 @@ fn cursor_skip_past_finder_near(search: &Search<'_>) -> Option<usize> {
     let (words, _rest) = bytes.as_chunks::<8>();
     let pattern = WORD_BYTES_LOW.wrapping_mul(u64::from(first));
     for (word_index, &word) in words.iter().take(NEAR_WORD_COUNT).enumerate() {
-        // A byte of `difference` is zero where the input holds `first`. Subtracting one from
-        // every byte borrows into the high bit of a zero byte, and of no byte below the first
-        // zero byte, so the lowest high bit set marks the first occurrence.
+        // As in `skip_until_byte_near`, kept apart from it: sharing the loop made this search a
+        // tenth to a quarter slower.
         let difference = u64::from_le_bytes(word) ^ pattern;
         let zeros = difference.wrapping_sub(WORD_BYTES_LOW) & !difference & WORD_BYTES_HIGH;
         if zeros != 0 {
@@ -359,6 +372,32 @@ fn cursor_skip_past_finder_near(search: &Search<'_>) -> Option<usize> {
         }
     }
     None
+}
+
+/// Looks for `byte` in the first 64 bytes of `bytes`, a word at a time in a register.
+///
+/// Returns the offset of its first occurrence, or else the number of bytes scanned, none of
+/// which is `byte`: a multiple of eight, at most 64.
+#[inline]
+fn skip_until_byte_near(bytes: &[u8], byte: u8) -> Result<usize, usize> {
+    let (words, _rest) = bytes.as_chunks::<8>();
+    let pattern = WORD_BYTES_LOW.wrapping_mul(u64::from(byte));
+    let near = words.iter().take(NEAR_WORD_COUNT);
+    let scanned_length = near.len() * 8;
+    assert!(scanned_length <= bytes.len(), "the words scanned are part of the input");
+    for (word_index, &word) in near.enumerate() {
+        // A byte of `difference` is zero where the input holds `byte`. Subtracting one from
+        // every byte borrows into the high bit of a zero byte, and of no byte below the first
+        // zero byte, so the lowest high bit set marks the first occurrence.
+        let difference = u64::from_le_bytes(word) ^ pattern;
+        let zeros = difference.wrapping_sub(WORD_BYTES_LOW) & !difference & WORD_BYTES_HIGH;
+        if zeros != 0 {
+            let offset = word_index * 8 + usize_from_u32(zeros.trailing_zeros() >> 3_u32);
+            assert!(offset < scanned_length, "the occurrence lies in the words scanned");
+            return Ok(offset);
+        }
+    }
+    Err(scanned_length)
 }
 
 /// Returns the length of the longest prefix of `bytes` whose bytes all satisfy `predicate`.
@@ -633,6 +672,24 @@ mod tests {
             assert!(cursor.skip_past(b"*/"), "the needle at {offset} is found");
             assert_eq!(usize_from_u32(cursor.offset()), offset + 2, "the cursor is past it");
         }
+    }
+
+    /// Puts the stop byte at every offset from 0 to 199 of an input without another one, and
+    /// once nowhere: the cursor stops on it wherever it is, in the words scanned first or in
+    /// what the search takes over, and at the end of the input when it is absent.
+    #[test]
+    fn skip_until_byte_stops_at_every_offset() {
+        for offset in 0..200_usize {
+            let mut input = vec![b'a'; 200];
+            input[offset] = b'\n';
+            let mut cursor = Cursor::new(&input);
+            assert_eq!(cursor.skip_until_byte(b'\n').len(), offset, "the bytes before the stop");
+            assert_eq!(cursor.first(), Some(b'\n'), "the stop byte comes next");
+        }
+        let input = [b'a'; 200];
+        let mut cursor = Cursor::new(&input);
+        assert_eq!(cursor.skip_until_byte(b'\n').len(), 200, "the whole input is skipped");
+        assert!(cursor.is_eof(), "nothing is left");
     }
 
     /// Puts up to seven lone first bytes of the needle in a row right before the needle, at

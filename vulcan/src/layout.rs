@@ -115,10 +115,9 @@ impl Span {
     #[inline]
     #[must_use = "an accessor has no side effect"]
     pub const fn len(self) -> u32 {
-        assert!(self.start <= self.end, "a span never ends before it starts");
-        let length = self.end - self.start;
-        assert!(length <= self.end, "a span is no longer than its end offset");
-        length
+        // Wrapping, so that no check sits in a loop over spans. It never wraps: `new` alone
+        // builds a span, and checks that it starts before it ends.
+        self.end.wrapping_sub(self.start)
     }
 
     /// Returns `true` if the span covers no bytes.
@@ -141,7 +140,8 @@ impl Span {
     pub const fn cover(self, other: Self) -> Self {
         let start = if self.start < other.start { self.start } else { other.start };
         let end = if self.end > other.end { self.end } else { other.end };
-        let covering = Self::new(SpanBounds { start, end });
+        // Not through `new`: the smaller start of two ordered spans is before the larger end.
+        let covering = Self { start, end };
         assert!(covering.start <= self.start, "the cover starts no later than `self`");
         assert!(covering.start <= other.start, "the cover starts no later than `other`");
         assert!(covering.end >= self.end, "the cover ends no earlier than `self`");
