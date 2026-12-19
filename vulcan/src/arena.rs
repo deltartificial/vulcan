@@ -22,8 +22,8 @@
 use crate::convert::{u32_from_usize, usize_from_u32};
 pub use bumpalo::Bump;
 use core::{
-    iter,
     mem::{self, MaybeUninit},
+    slice,
     sync::atomic::{AtomicU32, Ordering},
 };
 use thread_local::ThreadLocal;
@@ -107,7 +107,15 @@ impl BumpExtension for Bump {
 
     #[inline]
     fn allocate_one<Value>(&self, value: Value) -> &mut [Value] {
-        let slice = self.allocate_exact(iter::once(value));
+        const { assert!(!mem::needs_drop::<Value>(), "arena values must not need `Drop`") };
+        // One value needs no loop over an iterator: the arena places it directly, and refuses
+        // it if it does not fit.
+        let allocated = self.try_alloc(value);
+        assert!(allocated.is_ok(), "the arena has room for the items");
+        let Ok(stored) = allocated else {
+            unreachable!("checked above: the allocation succeeded");
+        };
+        let slice = slice::from_mut(stored);
         assert_eq!(slice.len(), 1, "one value, one element");
         assert!(slice.as_ptr().is_aligned(), "the arena aligns the value");
         slice
@@ -456,6 +464,7 @@ impl<Value> SliceStack<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::iter;
     use std::{panic, sync::Barrier, thread};
 
     /// Builds an arena of 1 KiB and allocates through every helper: the slices hold the moved
