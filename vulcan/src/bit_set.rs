@@ -89,10 +89,16 @@ impl<Index: TypedIndex> DenseBitSet<Index> {
     /// Panics only if an invariant of the set is broken, which is a bug in this module.
     #[must_use = "a new set does nothing until used"]
     pub fn new_filled(domain_count: u32) -> Self {
-        let mut set = Self::new_empty(domain_count);
-        // `insert_all` checks its own result: counting the bits here would read every word again.
-        set.insert_all();
-        assert_eq!(set.domain_count, domain_count, "filling keeps the domain");
+        // Built full, not built empty and then filled: the words are written once.
+        let word_count = usize_from_u32(domain_count.div_ceil(WORD_BITS));
+        let mut words: SmallVec<[Word; WORDS_INLINE]> = smallvec::smallvec![Word::MAX; word_count];
+        let mask = last_word_mask(domain_count);
+        // An empty domain has no word, and nothing beyond it to clear.
+        if let Some(last) = words.last_mut() {
+            *last &= mask;
+        }
+        let set = Self { domain_count, words, _index: PhantomData };
+        set.assert_invariants();
         assert!(set.words.len() * WORD_BITS_USIZE >= usize_from_u32(domain_count), "a bit each");
         set
     }
