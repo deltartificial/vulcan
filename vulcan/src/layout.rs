@@ -60,7 +60,7 @@ pub struct Span {
     end: u32,
 }
 
-/// The offsets of a [`Span`], named so that they cannot be swapped at a call site.
+/// The offsets of a [`Span`], named so that a call site reads which one is which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpanBounds {
     /// The offset of the first byte.
@@ -73,23 +73,36 @@ impl Span {
     /// The empty span at offset 0.
     pub const DUMMY: Self = Self::new(SpanBounds { start: 0, end: 0 });
 
-    /// Creates the span `bounds.start..bounds.end`.
+    /// Creates the span between the two offsets of `bounds`, the smaller one first.
+    ///
+    /// Offsets given in the wrong order are put in order, as in 1.x, so every pair of offsets
+    /// makes a span and none makes this function panic. A check that panics is a branch out of
+    /// the loop of the caller, which stops the compiler from building several spans per
+    /// instruction; ordering the offsets takes two selects and keeps that loop free of branches.
+    ///
+    /// ```
+    /// use vulcan::layout::{Span, SpanBounds};
+    ///
+    /// let span = Span::new(SpanBounds { start: 10, end: 4 });
+    /// assert_eq!((span.start(), span.end()), (4, 10));
+    /// ```
     ///
     /// # Panics
     ///
-    /// Panics if `bounds.start > bounds.end`: swapped offsets are a bug at the call site, not an
-    /// empty span.
+    /// Panics only if the ordered offsets are out of order, which the two selects rule out.
     #[inline]
     #[must_use = "a span has no effect unless stored"]
-    #[track_caller]
     pub const fn new(bounds: SpanBounds) -> Self {
-        assert!(bounds.start <= bounds.end, "span start after its end");
-        Self { start: bounds.start, end: bounds.end }
+        let start = if bounds.start <= bounds.end { bounds.start } else { bounds.end };
+        let end = if bounds.start <= bounds.end { bounds.end } else { bounds.start };
+        // Folds away: it restates the two selects above.
+        assert!(start <= end, "a span starts no later than it ends");
+        Self { start, end }
     }
 
     /// Returns the start offset.
     ///
-    /// Holds no assertion: [`new`](Self::new) alone builds a span and checks its order, and a
+    /// Holds no assertion: [`new`](Self::new) alone builds a span and orders its offsets, and a
     /// check here would run for every span a loop reads.
     #[inline]
     #[must_use = "an accessor has no side effect"]
@@ -99,7 +112,7 @@ impl Span {
 
     /// Returns the end offset (exclusive).
     ///
-    /// Holds no assertion: [`new`](Self::new) alone builds a span and checks its order, and a
+    /// Holds no assertion: [`new`](Self::new) alone builds a span and orders its offsets, and a
     /// check here would run for every span a loop reads.
     #[inline]
     #[must_use = "an accessor has no side effect"]
@@ -116,13 +129,13 @@ impl Span {
     #[must_use = "an accessor has no side effect"]
     pub const fn len(self) -> u32 {
         // Wrapping, so that no check sits in a loop over spans. It never wraps: `new` alone
-        // builds a span, and checks that it starts before it ends.
+        // builds a span, and puts the smaller offset first.
         self.end.wrapping_sub(self.start)
     }
 
     /// Returns `true` if the span covers no bytes.
     ///
-    /// Holds no assertion: [`new`](Self::new) alone builds a span and checks its order, and a
+    /// Holds no assertion: [`new`](Self::new) alone builds a span and orders its offsets, and a
     /// check here would run for every span a loop reads.
     #[inline]
     #[must_use = "an accessor has no side effect"]
@@ -151,7 +164,7 @@ impl Span {
 
     /// Returns the span as a `usize` range, to slice the source text.
     ///
-    /// Holds no assertion: [`new`](Self::new) alone builds a span and checks its order, and a
+    /// Holds no assertion: [`new`](Self::new) alone builds a span and orders its offsets, and a
     /// check here would run for every span a loop reads.
     #[inline]
     #[must_use = "a conversion has no side effect"]
@@ -252,18 +265,24 @@ mod tests {
         assert_ne!(hasher.hash_one(span(0, 1)), hasher.hash_one(span(1, 1)), "start matters");
     }
 
-    /// Builds a span from swapped offsets, which must crash rather than produce an empty span.
+    /// Builds spans from offsets in the wrong order, which must give the same span as the
+    /// offsets in order, never an empty or inverted one.
     #[test]
-    #[should_panic(expected = "span start after its end")]
-    fn rejects_swapped_offsets() {
-        let _span = span(8, 7);
+    fn orders_swapped_offsets() {
+        assert_eq!(span(8, 7), span(7, 8), "one byte");
+        assert_eq!(span(8, 7).len(), 1, "one byte long");
+        assert_eq!(span(20, 4).range(), 4..20, "a range that slices");
+        assert_eq!(span(9, 9), span(9, 9), "equal offsets stay an empty span");
+        assert!(span(9, 9).is_empty(), "equal offsets cover nothing");
     }
 
     /// Builds a span whose end is one below its start at the top of the `u32` range, the
-    /// boundary of the invalid inputs.
+    /// boundary where a length computed the wrong way round would wrap.
     #[test]
-    #[should_panic(expected = "span start after its end")]
-    fn rejects_swapped_offsets_at_the_top() {
-        let _span = span(u32::MAX, u32::MAX - 1);
+    fn orders_swapped_offsets_at_the_top() {
+        let top = span(u32::MAX, u32::MAX - 1);
+        assert_eq!((top.start(), top.end()), (u32::MAX - 1, u32::MAX), "ordered at the top");
+        assert_eq!(top.len(), 1, "one byte long");
+        assert_eq!(span(u32::MAX, 0).len(), u32::MAX, "the whole range");
     }
 }
