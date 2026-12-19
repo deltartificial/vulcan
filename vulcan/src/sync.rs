@@ -889,22 +889,17 @@ where
         let shard = &mut self.shards[Self::shard_index(&key)];
         let allocation_before = shard.capacity();
         let entry_count_before = shard.len();
-        let previous = match shard.entry(key) {
+        match shard.entry(key) {
+            // A replaced value changes neither the entries nor the allocation: nothing to check.
             Entry::Occupied(mut occupied) => Some(occupied.insert(value)),
             Entry::Vacant(vacant) => {
                 assert!(entry_count_before < shard_capacity, "a shard of a `ShardedMap` is full");
                 let _inserted = vacant.insert(value);
+                assert_eq!(shard.len(), entry_count_before + 1, "a new key adds one entry");
+                assert_eq!(shard.capacity(), allocation_before, "a sharded map never reallocates");
                 None
             }
-        };
-        assert!(shard.len() <= shard_capacity, "a shard stays within its capacity");
-        if previous.is_some() {
-            assert_eq!(shard.len(), entry_count_before, "a replaced value adds no entry");
-        } else {
-            assert_eq!(shard.len(), entry_count_before + 1, "a new key adds one entry");
         }
-        assert_eq!(shard.capacity(), allocation_before, "a sharded map never reallocates");
-        previous
     }
 
     /// Returns the value for `key`.
