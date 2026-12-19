@@ -260,8 +260,9 @@ impl<'input> Cursor<'input> {
     ///
     /// Returns `false`, consuming the rest of the input, if `needle` never occurs.
     ///
-    /// Builds a new searcher on every call; in a loop, prefer a [`StaticFinder`] passed to
-    /// the method [`skip_past_finder`](Self::skip_past_finder).
+    /// Builds a new searcher on every call that does not find `needle` in the next 64 bytes.
+    /// In a loop over longer distances, prefer a [`StaticFinder`], built once, passed to the
+    /// method [`skip_past_finder`](Self::skip_past_finder).
     ///
     /// # Panics
     ///
@@ -269,6 +270,13 @@ impl<'input> Cursor<'input> {
     #[inline]
     #[track_caller]
     pub fn skip_past(&mut self, needle: &[u8]) -> bool {
+        assert!(!needle.is_empty(), "an empty needle matches everywhere");
+        // A delimiter is usually near: the next bytes are looked at before a searcher is even
+        // built, which costs more than a short comment takes to scan.
+        if let Some(near) = cursor_skip_past_finder_near(&Search { haystack: self.rest, needle }) {
+            let _skipped = self.advance(near + needle.len());
+            return true;
+        }
         self.skip_past_finder(&build_finder(needle))
     }
 
